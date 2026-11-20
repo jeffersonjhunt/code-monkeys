@@ -365,3 +365,17 @@ def test_start_refuses_when_it_cannot_ask_a_host(F):
     sh(F["tmp"] / "deadssh", 'echo "ssh: connect to host: No route to host" >&2; exit 255\n')
     r = run(F, "start", "cpu-arm64", GD_REGISTRY_PASSWORD_FILE=F["secret"], PRIMATE_REFRESH_SSH=F["tmp"] / "deadssh")
     assert r.returncode == 1 and "could not check" in r.stdout, r.stdout + r.stderr
+
+
+def test_verify_compares_in_utc_whatever_offset_the_builder_stamped(F):
+    # real builders stamp local time + offset + nanoseconds; comparing the first 19 chars against a UTC --since read
+    # every fresh image as STALE (2026-11-20: 11:15 CST = 17:15Z, compared with 16:57Z as "11:15 < 16:57")
+    env = {"CPU_ARM64_IMAGES": "claude", "CPU_AMD64_HOST": "x86box", "CPU_AMD64_IMAGES": "claude"}
+    write_it(F, "claude", {"amd64": "2026-11-20T11:15:41.282934128-06:00", "arm64": "2026-11-20T11:13:19.697643953-06:00"})
+    r = run(F, "verify", "--since", "2026-11-20T16:57:05", **env)                 # 16:57Z < 17:13Z: fresh
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "amd64 2026-11-20T17:15:41Z" in r.stdout
+    r = run(F, "verify", "--since", "2026-11-20T17:14:00Z", **env)                # arm64 17:13:19Z is older
+    assert r.returncode == 1 and "arm64 built 2026-11-20T17:13:19Z" in r.stdout and "amd64 built" not in r.stdout
+    r = run(F, "verify", "--since", "2026-11-20T11:14:00-06:00", **env)           # the same instant, written in CST
+    assert r.returncode == 1 and "arm64 built 2026-11-20T17:13:19Z" in r.stdout

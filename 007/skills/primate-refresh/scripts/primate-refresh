@@ -28,6 +28,7 @@ Usage: primate-refresh <command> [args]
   status                   per host: running or finished, the rc, and the log's last lines
   manifest                 manifest-push.sh for every image of every leg (attached; needs the push secret file)
   verify [--since ISO8601] every image's :latest: the arches its legs build, and (with --since) built after it
+                           (compared in UTC; a --since without an offset is UTC)
 
 Config (env overrides the file): PRIMATE_REFRESH_CONF, default ~/.config/primate-refresh.conf -- see
 primate-refresh.conf.example. Exit: 0 ok | 1 refused/failed | 2 config/usage | 8 no push secret.
@@ -248,12 +249,19 @@ for spec in "$@"; do
   out=$(docker buildx imagetools inspect "$REG/codemonkeys/$img:latest" --format "{{json .Image}}" 2>&1) \
     || { echo "  MISSING $img: $(printf "%s" "$out" | tail -1)"; bad=1; continue; }
   printf "%s" "$out" | python3 -c "
-import json, sys
-img, want, since = sys.argv[1], set(sys.argv[2].split(\",\")), sys.argv[3]
+import json, re, sys
+from datetime import datetime, timezone
+def utc(t):   # builders stamp LOCAL time with an offset and nanoseconds (2026-11-20T11:15:41.282934128-06:00)
+    if not t: return None
+    t = re.sub(r\"(\\.[0-9]{6})[0-9]+\", r\"\\1\", t.strip()).replace(\"Z\", \"+00:00\")
+    d = datetime.fromisoformat(t)
+    return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+img, want, since = sys.argv[1], set(sys.argv[2].split(\",\")), utc(sys.argv[3])
 d = json.load(sys.stdin)
 d = d if any(\"/\" in k for k in d) else {\"linux/\" + d.get(\"architecture\", \"?\"): d}
-got = {k.split(\"/\")[1]: (v.get(\"created\") or \"\")[:19] for k, v in d.items() if k.split(\"/\")[1] != \"unknown\"}
-bad = [a for a in sorted(want) if a not in got] + [a + \" built \" + got[a] for a in sorted(want) if a in got and since and got[a] < since]
+at = {k.split(\"/\")[1]: utc(v.get(\"created\")) for k, v in d.items() if k.split(\"/\")[1] != \"unknown\"}
+got = {a: (t.strftime(\"%Y-%m-%dT%H:%M:%SZ\") if t else \"?\") for a, t in at.items()}
+bad = [a for a in sorted(want) if a not in at] + [a + \" built \" + got[a] for a in sorted(want) if a in at and since and (at[a] is None or at[a] < since)]
 print((\"  STALE \" if bad else \"  ok    \") + img.ljust(15) + \" \" + \"  \".join(a + \" \" + got[a] for a in sorted(got)) + ((\"   -- missing/old: \" + \", \".join(bad)) if bad else \"\"))
 sys.exit(1 if bad else 0)" "$img" "$want" "$since" || bad=1
 done
