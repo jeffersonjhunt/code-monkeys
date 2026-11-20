@@ -114,7 +114,7 @@ git merge-base --is-ancestor HEAD "$2" 2>/dev/null && echo ff=yes || echo ff=no
 echo "registry=$(sed -n "s/^CODEMONKEYS_REGISTRY=//p" "$HOME/.config/code-monkeys/registry.conf" 2>/dev/null | tail -1)"
 r=$(sed -n "s/^CODEMONKEYS_REGISTRY=//p" "$HOME/.config/code-monkeys/registry.conf" 2>/dev/null | tail -1)
 [ -n "$r" ] && echo "tls=$(curl -s -o /dev/null --max-time 8 -w "%{http_code}" "https://$r/v2/" 2>/dev/null)"
-echo "running=$(pgrep -f "[.]/(build|manifest)-push[.]sh" 2>/dev/null | wc -l | tr -d " ")"
+echo "running=$(pgrep -f "^(/[^ ]*/)?bash [.]/(build|manifest)-push[.]sh" 2>/dev/null | wc -l | tr -d " ")"
 command -v nvidia-smi >/dev/null 2>&1 && echo nvidia=yes || echo nvidia=no
 echo "memgib=$(awk "/^MemAvailable:/ {print int(\$2/1048576)}" /proc/meminfo 2>/dev/null)"
 echo "probe=done"'
@@ -168,6 +168,7 @@ cmd_sync() {
   [ $rc = 0 ] || die "sync failed (above)"
 }
 
+# (bash ./x.sh: the publish scripts are mode 644 in git -- a run as ./x.sh is "Permission denied", rc 126)
 # On the host: the secret (stdin) -> a 0700 shm dir; a detached runner does each leg's build-push.sh in turn and
 # shreds the dir when it exits, on every path. $1 checkout, $2 log dir, $3 stamp, then (name, build args, images)...
 START='umask 077
@@ -182,7 +183,7 @@ cd "$co/primates" || exit 3
 rc=0
 while [ $# -ge 3 ]; do
   echo ">>> primate-refresh leg $1 @ $(date -u +%FT%TZ): BUILD_ARGS=[$2] images: $3"
-  BUILD_ARGS="$2" GD_REGISTRY_PASSWORD_FILE="$d/s" ./build-push.sh $3 || { rc=$?; echo ">>> primate-refresh leg $1 FAILED rc=$rc"; break; }
+  BUILD_ARGS="$2" GD_REGISTRY_PASSWORD_FILE="$d/s" bash ./build-push.sh $3 || { rc=$?; echo ">>> primate-refresh leg $1 FAILED rc=$rc"; break; }
   shift 3
 done
 echo ">>> primate-refresh FINISHED rc=$rc @ $(date -u +%FT%TZ)"
@@ -213,12 +214,12 @@ cmd_start() {
 
 STATUS='logs=$(xp "~/$1"); f=$(ls -1t "$logs"/*.log 2>/dev/null | head -1)
 [ -n "$f" ] || { echo "no runs"; exit 0; }
-if pgrep -f "[.]/build-push[.]sh" >/dev/null; then st=RUNNING; else st=$(grep -o "FINISHED rc=[0-9]*" "$f" | tail -1); st=${st:-STOPPED (no FINISHED line)}; fi
+if pgrep -f "^(/[^ ]*/)?bash [.]/build-push[.]sh" >/dev/null; then st=RUNNING; else st=$(grep -o "FINISHED rc=[0-9]*" "$f" | tail -1); st=${st:-STOPPED (no FINISHED line)}; fi
 echo "$st  $f"; grep -E "^>>> " "$f" | tail -4 | sed "s/^/      /"'
 
 cmd_status() { need_config; local h; for h in $(hosts); do printf '  %s: ' "$h"; rsh "$h" "$STATUS" "$LOG_DIR" < /dev/null; done; }
 
-MANIFEST='cd "$(xp "$1")/primates" || exit 3; shift; CM_PASSWORD_STDIN=1 ./manifest-push.sh "$@"'
+MANIFEST='cd "$(xp "$1")/primates" || exit 3; shift; CM_PASSWORD_STDIN=1 bash ./manifest-push.sh "$@"'
 
 cmd_manifest() {
   need_config
