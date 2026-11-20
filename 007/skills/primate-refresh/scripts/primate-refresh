@@ -114,7 +114,7 @@ git merge-base --is-ancestor HEAD "$2" 2>/dev/null && echo ff=yes || echo ff=no
 echo "registry=$(sed -n "s/^CODEMONKEYS_REGISTRY=//p" "$HOME/.config/code-monkeys/registry.conf" 2>/dev/null | tail -1)"
 r=$(sed -n "s/^CODEMONKEYS_REGISTRY=//p" "$HOME/.config/code-monkeys/registry.conf" 2>/dev/null | tail -1)
 [ -n "$r" ] && echo "tls=$(curl -s -o /dev/null --max-time 8 -w "%{http_code}" "https://$r/v2/" 2>/dev/null)"
-echo "running=$(pgrep -f "^(/[^ ]*/)?bash [.]/(build|manifest)-push[.]sh" 2>/dev/null | wc -l | tr -d " ")"
+echo "running=$(pgrep -f "^(/[^ ]*/)?bash [.]/(build|manifest)-push[.]sh" 2>/dev/null | wc -l | tr -d " ")"   # = $RUNNING
 command -v nvidia-smi >/dev/null 2>&1 && echo nvidia=yes || echo nvidia=no
 echo "memgib=$(awk "/^MemAvailable:/ {print int(\$2/1048576)}" /proc/meminfo 2>/dev/null)"
 echo "probe=done"'
@@ -168,6 +168,10 @@ cmd_sync() {
   [ $rc = 0 ] || die "sync failed (above)"
 }
 
+# a REAL run's command line is "[/path/]bash ./build-push.sh ..." (the runner, or the script's own shebang); a line that
+# merely mentions the name (an editor, an agent's shell) must not count
+RUNNING='pgrep -f "^(/[^ ]*/)?bash [.]/(build|manifest)-push[.]sh" 2>/dev/null | wc -l | tr -d " "'
+
 # (bash ./x.sh: the publish scripts are mode 644 in git -- a run as ./x.sh is "Permission denied", rc 126)
 # On the host: the secret (stdin) -> a 0700 shm dir; a detached runner does each leg's build-push.sh in turn and
 # shreds the dir when it exits, on every path. $1 checkout, $2 log dir, $3 stamp, then (name, build args, images)...
@@ -203,8 +207,16 @@ cmd_start() {
     [ -n "$(leg_host "$l")" ] || RC=2 die "leg $l has no host in the config"
   done
   local sf; sf=$(secret_file) || exit $?
-  local stamp h legargs; stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  for h in $(for l in "${want[@]}"; do leg_host "$l"; echo; done | awk 'NF && !s[$0]++'); do
+  local stamp h legargs n targets busy=0; stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  targets=$(for l in "${want[@]}"; do leg_host "$l"; echo; done | awk 'NF && !s[$0]++')
+  # every target host first, before ANY start: one build per host, and a refusal never leaves a partial start.
+  # A host that cannot be asked is refused too -- "could not check" is not "nothing running".
+  for h in $targets; do
+    n=$(rsh "$h" "$RUNNING" < /dev/null 2>/dev/null) || { echo "  REFUSED $h: could not check for a running build (ssh?)"; busy=1; continue; }
+    [ "$n" = 0 ] || { echo "  REFUSED $h: a build-push/manifest-push is already running ($n)"; busy=1; }
+  done
+  [ $busy = 0 ] || die "start refused: nothing was started (above)"
+  for h in $targets; do
     legargs=()
     for l in "${want[@]}"; do [ "$(leg_host "$l")" = "$h" ] && legargs+=("$l" "$(leg_args "$l")" "$(leg_images "$l")"); done
     printf '  %s: ' "$h"

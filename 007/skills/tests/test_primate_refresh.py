@@ -344,3 +344,24 @@ def test_a_leg_after_a_refused_one_is_judged_on_its_own(F):
     assert any(l.startswith("  REFUSED cpu-amd64") for l in lines)
     assert not any(l.startswith("  ok      cpu-amd64") for l in lines), r.stdout
     assert any(l.startswith("  ok      cpu-arm64") for l in lines), r.stdout
+
+
+def test_start_refuses_a_host_already_building_and_starts_nothing(F):
+    d = F["tmp"] / "running"; d.mkdir()
+    (d / "build-push.sh").write_text("sleep 30\n")
+    p = subprocess.Popen(["bash", "./build-push.sh", "codemonkey"], cwd=d, start_new_session=True)
+    try:
+        r = run(F, "start", "cpu-arm64", GD_REGISTRY_PASSWORD_FILE=F["secret"])
+        assert r.returncode == 1 and "already running" in r.stdout and "nothing was started" in r.stderr, r.stdout + r.stderr
+        assert not (F["home"] / "runs").exists()          # no run was started, no log written
+    finally:
+        os.killpg(p.pid, 9); p.wait()
+    r = run(F, "start", "cpu-arm64", GD_REGISTRY_PASSWORD_FILE=F["secret"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    wait_finished(F)
+
+
+def test_start_refuses_when_it_cannot_ask_a_host(F):
+    sh(F["tmp"] / "deadssh", 'echo "ssh: connect to host: No route to host" >&2; exit 255\n')
+    r = run(F, "start", "cpu-arm64", GD_REGISTRY_PASSWORD_FILE=F["secret"], PRIMATE_REFRESH_SSH=F["tmp"] / "deadssh")
+    assert r.returncode == 1 and "could not check" in r.stdout, r.stdout + r.stderr
