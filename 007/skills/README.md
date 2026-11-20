@@ -22,7 +22,7 @@ Each skill lives in its own directory and follows a standard structure:
 | [althingi](althingi/) | Roundtable discussions with multiple agent voices (subagent or solo mode) |
 | [docs-issues](docs-issues/) | Manage markdown-based issues in docs/reviews/ and export to GitHub/GitLab/todo.md |
 | [spark-bench](spark-bench/) | Run LLM eval harnesses (AIME 25, GPQA, LiveCodeBench v6, tau2-bench, SWE-Bench Verified) against the spark-cluster from the x86 bench host |
-| [spark-build](spark-build/) | Build the `cuda-*` primate images on a spark-cluster node, draining it from the cluster first |
+| [primate-refresh](primate-refresh/) | Rebuild and publish the whole primate family multi-arch (CPU chain per arch, `cuda-*` on a GPU host per arch, then the `:latest` manifests) over ssh; hosts come from private config. Replaces `spark-build` |
 | [sdlc](sdlc/) | The default software development lifecycle every agent follows — intake through release |
 | [agent-team](agent-team/) | Multi-agent team orchestration (PM, Architect, Developer, Designer, Tester, Reviewer) with HITL checkpoints at every phase |
 | [apple-xcodebuild](apple-xcodebuild/) | Scaffold, build, test, run and screenshot iOS, iPadOS and macOS apps (incl. cross-platform) from a container via SSH to a macOS host, or on the Mac itself |

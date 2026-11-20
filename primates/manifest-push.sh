@@ -22,8 +22,8 @@ export DOCKER_CONFIG="$PUSHCFG"      # imagetools inspect + create both talk to 
 # The default sweep. Deliberately excluded, publish these by name instead:
 #   nyckel, samba  — standalone primates, published explicitly (see primates/CLAUDE.md)
 #   cuda-base      — ships :runtime + :devel, has no :latest to assemble
-#   cuda-vllm      — published through the spark-cluster's own deploy pipeline, not this sweep
-#                    (see spark/cluster/README.md); run `./manifest-push.sh cuda-vllm` to do it here
+#   cuda-vllm      — an hours-long GPU build, published deliberately: `./manifest-push.sh cuda-vllm`
+#                    (the primate-refresh skill names it, with every other image its legs built)
 ALL=(codemonkey minion embedded rust miniforge3 lamp huggingface claude opencode aichat kiro spark-bench cuda-comfy cuda-llama-cpp)
 if [ "$#" -gt 0 ]; then ALL=("$@"); fi
 
