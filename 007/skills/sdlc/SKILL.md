@@ -117,7 +117,7 @@ Every one of these comes from a check that passed while being wrong.
   the main checkout. Check the skipped count, not just the passed count, and confirm it in both.
 - **Prefer a fixture to ambient config.** A test that reads the maintainer's local file runs on one
   machine and skips everywhere else, which is how five stale assertions survived unnoticed in
-  `spark-build`. Give the script a seam and feed it a fixture; then every test runs everywhere.
+  `spark-build` (since folded into `primate-refresh`). Give the script a seam and feed it a fixture; then every test runs everywhere.
 - **On any test failure: stop.** Write down what failed and the proposed fix, and check with the host
   before changing code or tests. Never chase green.
 

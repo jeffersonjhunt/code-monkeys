@@ -59,14 +59,15 @@ scripts also read directly; it is never stored on a build host.)
 - **Exceptions:** `spark-bench` is **amd64-only** (SWE-Bench testbeds are x86); `samba` is **amd64-only
   today** (only minerva serves files — `arm64` builds fine if an aarch64 host ever needs it); `cuda-base`
   ships `:runtime` + `:devel`, no `:latest`. **`cuda-vllm` is not in `manifest-push.sh`'s default
-  sweep** — it reaches ECR through the spark-cluster's own deploy pipeline
-  (`spark/cluster/README.md`), so publish it here by naming it explicitly:
-  `./manifest-push.sh cuda-vllm`.
+  sweep** (a deliberate, hours-long GPU build), so publish it by naming it: `./manifest-push.sh cuda-vllm`.
+- **The whole family at once:** the `primate-refresh` skill (`007/skills/primate-refresh`) drives `build-push.sh`
+  on one host per arch (plus a GPU host per arch for `cuda-*`) over ssh, then `manifest-push.sh` for every image
+  (`cuda-vllm`, `nyckel`, `samba` included), then verifies every `:latest` has its arches.
 - **Standalone primates** (`nyckel`, `samba`) are NOT in `build-push.sh`/`manifest-push.sh`'s default
   arrays — publish them explicitly: `./build-push.sh samba` (on each arch) then `./manifest-push.sh samba`.
 
-`primate <name>` (in `../zfuncs`) pulls from ECR on demand and retags to the local name, so a fresh host
-runs any primate without building it first.
+`primate <name>` (in `../zfuncs`) pulls from the fleet registry on demand (`primate-pull`, with its file-based
+pull-only login) and retags to the local name, so a fresh host runs any primate without building it first.
 
 ## Adding a primate
 
@@ -109,7 +110,7 @@ debian:trixie-slim
 └── samba            (the fleet's file-server primate — smbd + vfs_fruit/catia/recycle/streams_xattr on Debian trixie / Samba 4.22. NOT FROM codemonkey: a single-purpose daemon stays small + builds on any arch. Replaced the abandoned dperson/samba (Samba 4.12.2 / Alpine 3.12, EOL 2022) whose smbd SEGFAULTED on macOS Finder copies — surfaced on the Mac as error -8062. Entrypoint reimplements the dperson `-u`/`-g`/`-s` flag interface + bakes the macOS/Time-Machine defaults (fruit:metadata=stream for fast small-file copies). g.deceiver's control-plane compose consumes it as `//minerva/Infrastructure` + Backups/Documents/Media/Software.)
 ```
 
-`cuda-base` is built in two flavors from a single `cuda-base.dockerfile` via the `CUDA_FLAVOR` build arg: `:runtime` (slim, for images that only run prebuilt binaries) and `:devel` (ships nvcc + headers, for images that JIT-compile CUDA at runtime). The three `cuda-*` `.build` Makefile targets list `cuda-base.build` as a prerequisite, so it is built automatically (and the spark-build skill, which runs `make <img>.build`, picks it up for free). Build stages of the multi-stage images stay on the raw `nvidia/cuda` devel image — they are throwaway, so only the shipping stages extend `cuda-base`.
+`cuda-base` is built in two flavors from a single `cuda-base.dockerfile` via the `CUDA_FLAVOR` build arg: `:runtime` (slim, for images that only run prebuilt binaries) and `:devel` (ships nvcc + headers, for images that JIT-compile CUDA at runtime). The three `cuda-*` `.build` Makefile targets list `cuda-base.build` as a prerequisite, so it is built automatically (and so does `build-push.sh`, which runs `make <img>.build`). Build stages of the multi-stage images stay on the raw `nvidia/cuda` devel image — they are throwaway, so only the shipping stages extend `cuda-base`.
 
 ### CUDA version standard
 

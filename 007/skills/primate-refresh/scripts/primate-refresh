@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# primate-refresh -- rebuild the whole primate family and publish it multi-arch, driving the build hosts over ssh.
+#
+# The CPU chain FROMs local tags (codemonkey -> miniforge3 -> claude ...), so a multi-arch publish means a NATIVE build
+# on one amd64 host and one arm64 host (primates/build-push.sh, per-arch tags), then one manifest assembly
+# (primates/manifest-push.sh). The cuda-* images build on a GPU host of each arch. This script runs those scripts on
+# the hosts; it builds nothing itself.
+#
+# Nothing here names a host, user or registry: hosts come from env or ${PRIMATE_REFRESH_CONF:-~/.config/
+# primate-refresh.conf}; the registry is each host's own code-monkeys registry.conf (primates/registry-lib.sh).
+#
+# The push robot's secret is read from a FILE on this side ($GD_REGISTRY_PASSWORD_FILE -- g.deceiver's
+# `harbor-cred.sh build-push -- ...` -- or $PUSH_SECRET_FILE) and only ever crosses on ssh's stdin: never argv, never a
+# log. On the build host it lives in a 0700 /dev/shm dir for the run and is shredded when the run exits.
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: primate-refresh <command> [args]
+
+  plan                     the legs (host, arch, images, build args) from the config; no network
+  preflight [--allow-busy] every leg's host: ssh, arch, docker, a clean checkout that fast-forwards to CM_REF,
+                           registry.conf (not ECR), no build already running; GPU legs: an NVIDIA GPU and
+                           MemAvailable >= the leg's minimum; BUSY_CHECK_CMD (if set) must pass. Exit 1 = refused
+  sync                     fast-forward each host's checkout to CM_REF (--ff-only; a dirty checkout is refused)
+  start <leg>...           start the legs DETACHED (legs on one host run one after another, in the order given).
+                           Needs the push secret file. Legs: cpu-amd64 cpu-arm64 gpu-amd64 gpu-arm64 | all
+  status                   per host: running or finished, the rc, and the log's last lines
+  manifest                 manifest-push.sh for every image of every leg (attached; needs the push secret file)
+  verify [--since ISO8601] every image's :latest: the arches its legs build, and (with --since) built after it
+
+Config (env overrides the file): PRIMATE_REFRESH_CONF, default ~/.config/primate-refresh.conf -- see
+primate-refresh.conf.example. Exit: 0 ok | 1 refused/failed | 2 config/usage | 8 no push secret.
+EOF
+}
+
+die() { echo "primate-refresh: $*" >&2; exit "${RC:-1}"; }
+
+# ---- config: env wins over the file -----------------------------------------------------------------------------
+VARS=(SSH_USER CM_DIR CM_REF LOG_DIR CPU_AMD64_HOST CPU_ARM64_HOST GPU_AMD64_HOST GPU_ARM64_HOST
+      CPU_AMD64_IMAGES CPU_ARM64_IMAGES GPU_AMD64_IMAGES GPU_ARM64_IMAGES
+      CPU_AMD64_BUILD_ARGS CPU_ARM64_BUILD_ARGS GPU_AMD64_BUILD_ARGS GPU_ARM64_BUILD_ARGS
+      GPU_AMD64_MIN_MEM_GIB GPU_ARM64_MIN_MEM_GIB MANIFEST_HOST BUSY_CHECK_CMD)
+declare -A ENVSET=()
+for v in "${VARS[@]}"; do [ -n "${!v+x}" ] && ENVSET[$v]=${!v}; done
+CONF=${PRIMATE_REFRESH_CONF:-$HOME/.config/primate-refresh.conf}
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+for v in "${!ENVSET[@]}"; do printf -v "$v" '%s' "${ENVSET[$v]}"; done
+
+CHAIN="codemonkey minion embedded rust miniforge3 lamp huggingface claude opencode aichat kiro"
+: "${CM_REF:=origin/master}" "${LOG_DIR:=.cache/primate-refresh}"
+: "${CPU_AMD64_IMAGES:=$CHAIN spark-bench nyckel samba}"   # spark-bench + samba are amd64-only
+: "${CPU_ARM64_IMAGES:=$CHAIN nyckel}"
+: "${GPU_AMD64_IMAGES:=cuda-comfy cuda-llama-cpp cuda-vllm}" "${GPU_ARM64_IMAGES:=cuda-comfy cuda-llama-cpp cuda-vllm}"
+: "${CPU_AMD64_BUILD_ARGS:=}" "${CPU_ARM64_BUILD_ARGS:=}" "${GPU_ARM64_BUILD_ARGS:=}"
+: "${GPU_AMD64_BUILD_ARGS:=--build-arg MAX_JOBS=6 --build-arg NVCC_THREADS=6}"   # a ~30 GB GPU box (primates/CLAUDE.md)
+: "${GPU_AMD64_MIN_MEM_GIB:=20}" "${GPU_ARM64_MIN_MEM_GIB:=90}"                    # cuda-vllm peaks ~70-90 GB at 24/4
+SSH=${PRIMATE_REFRESH_SSH:-ssh}   # the tests' seam
+
+LEGS=(cpu-amd64 cpu-arm64 gpu-amd64 gpu-arm64)
+key() { local l=${1^^}; printf '%s' "${l//-/_}"; }                 # cpu-amd64 -> CPU_AMD64
+leg_host() { local k; k="$(key "$1")_HOST"; printf '%s' "${!k:-}"; }
+leg_images() { local k; k="$(key "$1")_IMAGES"; printf '%s' "${!k}"; }
+leg_args() { local k; k="$(key "$1")_BUILD_ARGS"; printf '%s' "${!k}"; }
+leg_arch() { printf '%s' "${1#*-}"; }
+mhost() { local h=${MANIFEST_HOST:-${CPU_AMD64_HOST:-}}; [ -n "$h" ] || RC=2 die "no MANIFEST_HOST and no CPU_AMD64_HOST"; printf %s "$h"; }
+enabled() { local l out=(); for l in "${LEGS[@]}"; do [ -n "$(leg_host "$l")" ] && out+=("$l"); done; printf '%s\n' "${out[@]}"; }
+
+need_config() {
+  # an unquoted CM_DIR=~/x in the config is expanded HERE, to this machine's home -- not the build hosts'
+  case "${CM_DIR:-}" in "$HOME"/*) echo "primate-refresh: WARNING: CM_DIR=$CM_DIR is under THIS machine's home; for the remote home quote it: CM_DIR='~/${CM_DIR#"$HOME"/}'" >&2 ;; esac
+  [ -n "${CM_DIR:-}" ] || RC=2 die "CM_DIR is not set (the code-monkeys checkout on the build hosts): see $CONF / primate-refresh.conf.example"
+  [ -n "$(enabled)" ] || RC=2 die "no leg has a host: set CPU_AMD64_HOST / CPU_ARM64_HOST / GPU_*_HOST in $CONF"
+}
+
+# rsh HOST SCRIPT [ARG...] -- run SCRIPT under bash on HOST with a login-grade PATH; args quoted, never interpolated
+rsh() {
+  local h=$1 s=$2; shift 2
+  local pre='export PATH=/usr/local/bin:$HOME/.local/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH
+xp() { case $1 in "~/"*) printf "%s\n" "$HOME/${1#\~/}";; *) printf "%s\n" "$1";; esac; }
+'
+  "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=60 "${SSH_USER:+$SSH_USER@}$h" \
+    "bash -c $(printf %q "$pre$s") primate-refresh$(printf ' %q' "$@")"
+}
+
+secret_file() {
+  local f=${GD_REGISTRY_PASSWORD_FILE:-${PUSH_SECRET_FILE:-}}
+  [ -n "$f" ] || RC=8 die "no push secret: run under g.deceiver's \`harbor-cred.sh build-push -- primate-refresh ...\` (GD_REGISTRY_PASSWORD_FILE) or set PUSH_SECRET_FILE"
+  [ -s "$f" ] && [ -r "$f" ] || RC=8 die "the push secret file is empty or unreadable"
+  printf '%s' "$f"
+}
+
+uniq_words() { local w seen=" " out=(); for w in "$@"; do [[ "$seen" == *" $w "* ]] || { out+=("$w"); seen+="$w "; }; done; printf '%s ' "${out[@]}"; }
+all_images() { local l acc=(); while read -r l; do [ -n "$l" ] && acc+=($(leg_images "$l")); done < <(enabled); uniq_words "${acc[@]}"; }
+hosts() { local l acc=(); while read -r l; do [ -n "$l" ] && acc+=("$(leg_host "$l")"); done < <(enabled); uniq_words "${acc[@]}"; }
+
+cmd_plan() {
+  need_config
+  echo "ref: $CM_REF   checkout: $CM_DIR   logs: ~/$LOG_DIR on each host"
+  local l; while read -r l; do
+    printf '  %-10s %-24s %s\n' "$l" "$(leg_host "$l")" "$(leg_images "$l")"
+    [ -n "$(leg_args "$l")" ] && printf '  %-10s %-24s BUILD_ARGS=%s\n' "" "" "$(leg_args "$l")"
+  done < <(enabled)
+  echo "manifest + verify on: ${MANIFEST_HOST:-${CPU_AMD64_HOST:-<none: set MANIFEST_HOST>}}   images: $(all_images)"
+}
+
+PROBE='cd "$(xp "$1")" 2>/dev/null || { echo "checkout=missing"; exit 0; }
+echo "arch=$(uname -m)"
+echo "docker=$(docker version --format "{{.Server.Version}}" 2>/dev/null)"
+echo "dirty=$(git status --porcelain --untracked-files=no | wc -l | tr -d " ")"
+git fetch -q origin 2>/dev/null; echo "ref=$(git rev-parse -q --verify "$2^{commit}" 2>/dev/null)"
+git merge-base --is-ancestor HEAD "$2" 2>/dev/null && echo ff=yes || echo ff=no
+echo "registry=$(sed -n "s/^CODEMONKEYS_REGISTRY=//p" "$HOME/.config/code-monkeys/registry.conf" 2>/dev/null | tail -1)"
+r=$(sed -n "s/^CODEMONKEYS_REGISTRY=//p" "$HOME/.config/code-monkeys/registry.conf" 2>/dev/null | tail -1)
+[ -n "$r" ] && echo "tls=$(curl -s -o /dev/null --max-time 8 -w "%{http_code}" "https://$r/v2/" 2>/dev/null)"
+echo "running=$(pgrep -f "[.]/(build|manifest)-push[.]sh" 2>/dev/null | wc -l | tr -d " ")"
+command -v nvidia-smi >/dev/null 2>&1 && echo nvidia=yes || echo nvidia=no
+echo "memgib=$(awk "/^MemAvailable:/ {print int(\$2/1048576)}" /proc/meminfo 2>/dev/null)"
+echo "probe=done"'
+
+cmd_preflight() {
+  need_config
+  local allow_busy=0; [ "${1:-}" = --allow-busy ] && allow_busy=1
+  local bad=0 l h out want got
+  while read -r l; do
+    h=$(leg_host "$l"); lbad=0
+    out=$(rsh "$h" "$PROBE" "$CM_DIR" "$CM_REF" < /dev/null 2>&1) || true
+    v() { printf '%s\n' "$out" | sed -n "s/^$1=//p" | tail -1; }
+    fail() { echo "  REFUSED $l on $h: $*"; bad=1; lbad=1; }
+    [ "$(v checkout)" = missing ] && { fail "no checkout at $CM_DIR"; continue; }
+    if [ "$(v probe)" != done ]; then fail "could not probe the host (ssh?): $(printf '%s' "$out" | tail -1)"; continue; fi
+    want=$(leg_arch "$l"); case "$(v arch)" in x86_64) got=amd64 ;; aarch64|arm64) got=arm64 ;; *) got="$(v arch)" ;; esac
+    [ "$got" = "$want" ] || fail "arch is $got, the leg needs $want"
+    [ -n "$(v docker)" ] || fail "docker does not answer"
+    [ "$(v dirty)" = 0 ] || fail "the checkout has $(v dirty) modified tracked file(s)"
+    [ -n "$(v ref)" ] || fail "$CM_REF does not resolve there"
+    [ "$(v ff)" = yes ] || fail "HEAD cannot fast-forward to $CM_REF (local commits?)"
+    case "$(v registry)" in "") fail "no registry.conf (CODEMONKEYS_REGISTRY)";; *.dkr.ecr.*) fail "registry.conf names ECR (retired)";; esac
+    [ "$(v running)" = 0 ] || fail "a build-push/manifest-push is already running"
+    case "$(v tls)" in 401|200) ;; "") ;; *) fail "the registry does not answer over TLS with this host's trust (got '$(v tls)'): install the fleet CA";; esac
+    if [[ $l == gpu-* ]]; then
+      local k mem; k="$(key "$l")_MIN_MEM_GIB"; mem=$(v memgib)
+      [ "$(v nvidia)" = yes ] || fail "no nvidia-smi: not a GPU host"
+      [ "${mem:-0}" -ge "${!k}" ] 2>/dev/null || fail "MemAvailable ${mem:-?} GiB < ${!k} GiB"
+    fi
+    if [ -n "${BUSY_CHECK_CMD:-}" ]; then
+      local bout; bout=$(bash -c "${BUSY_CHECK_CMD//\{host\}/$h}" 2>&1 < /dev/null)   # its ssh must not eat the leg list
+      if [ $? != 0 ]; then
+        if [ $allow_busy = 1 ]; then echo "  WARN   $l on $h: busy, allowed (--allow-busy): $bout"
+        else fail "busy (BUSY_CHECK_CMD): $bout"; fi
+      fi
+    fi
+    [ "$lbad" = 0 ] && echo "  ok      $l on $h ($got, docker $(v docker), $(v memgib) GiB available)"
+  done < <(enabled)
+  [ $bad = 0 ] || die "preflight refused (above)"
+  echo "preflight: every leg ok"
+}
+
+SYNC='cd "$(xp "$1")" || exit 3
+[ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "dirty checkout: refused"; exit 1; }
+git fetch -q origin && git merge -q --ff-only "$2" && echo "now at $(git log -1 --format="%h %s")"'
+
+cmd_sync() {
+  need_config
+  local h rc=0
+  for h in $(hosts); do printf '  %s: ' "$h"; rsh "$h" "$SYNC" "$CM_DIR" "$CM_REF" < /dev/null || { rc=1; echo "  sync FAILED on $h"; }; done
+  [ $rc = 0 ] || die "sync failed (above)"
+}
+
+# On the host: the secret (stdin) -> a 0700 shm dir; a detached runner does each leg's build-push.sh in turn and
+# shreds the dir when it exits, on every path. $1 checkout, $2 log dir, $3 stamp, then (name, build args, images)...
+START='umask 077
+d=$(mktemp -d /dev/shm/primate-refresh.XXXXXX 2>/dev/null || mktemp -d) || exit 3
+cat > "$d/s"; [ -s "$d/s" ] || { rm -rf "$d"; echo "no secret on stdin"; exit 8; }
+cat > "$d/run.sh" <<"RUNNER"
+d=$1 co=$2; shift 2
+wipe() { if command -v shred >/dev/null; then find "$d" -type f -exec shred -u {} + 2>/dev/null; fi; rm -rf "$d"; }
+trap wipe EXIT
+trap "exit 130" INT TERM HUP
+cd "$co/primates" || exit 3
+rc=0
+while [ $# -ge 3 ]; do
+  echo ">>> primate-refresh leg $1 @ $(date -u +%FT%TZ): BUILD_ARGS=[$2] images: $3"
+  BUILD_ARGS="$2" GD_REGISTRY_PASSWORD_FILE="$d/s" ./build-push.sh $3 || { rc=$?; echo ">>> primate-refresh leg $1 FAILED rc=$rc"; break; }
+  shift 3
+done
+echo ">>> primate-refresh FINISHED rc=$rc @ $(date -u +%FT%TZ)"
+exit $rc
+RUNNER
+co=$(xp "$1"); logs=$(xp "~/$2"); mkdir -p "$logs"; log="$logs/$3.log"; shift 3
+run=$(command -v setsid || true)
+$run nohup bash "$d/run.sh" "$d" "$co" "$@" > "$log" 2>&1 < /dev/null &
+echo "started pid=$! log=$log"'
+
+cmd_start() {
+  need_config
+  [ $# -gt 0 ] || RC=2 die "start needs legs: ${LEGS[*]} | all"
+  local want=() l; for l in "$@"; do if [ "$l" = all ]; then mapfile -t want < <(enabled); break; fi; want+=("$l"); done
+  for l in "${want[@]}"; do
+    case " ${LEGS[*]} " in *" $l "*) ;; *) RC=2 die "unknown leg '$l' (${LEGS[*]} | all)";; esac
+    [ -n "$(leg_host "$l")" ] || RC=2 die "leg $l has no host in the config"
+  done
+  local sf; sf=$(secret_file) || exit $?
+  local stamp h legargs; stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  for h in $(for l in "${want[@]}"; do leg_host "$l"; echo; done | awk 'NF && !s[$0]++'); do
+    legargs=()
+    for l in "${want[@]}"; do [ "$(leg_host "$l")" = "$h" ] && legargs+=("$l" "$(leg_args "$l")" "$(leg_images "$l")"); done
+    printf '  %s: ' "$h"
+    rsh "$h" "$START" "$CM_DIR" "$LOG_DIR" "$stamp" "${legargs[@]}" < "$sf" || die "start on $h failed"
+  done
+}
+
+STATUS='logs=$(xp "~/$1"); f=$(ls -1t "$logs"/*.log 2>/dev/null | head -1)
+[ -n "$f" ] || { echo "no runs"; exit 0; }
+if pgrep -f "[.]/build-push[.]sh" >/dev/null; then st=RUNNING; else st=$(grep -o "FINISHED rc=[0-9]*" "$f" | tail -1); st=${st:-STOPPED (no FINISHED line)}; fi
+echo "$st  $f"; grep -E "^>>> " "$f" | tail -4 | sed "s/^/      /"'
+
+cmd_status() { need_config; local h; for h in $(hosts); do printf '  %s: ' "$h"; rsh "$h" "$STATUS" "$LOG_DIR" < /dev/null; done; }
+
+MANIFEST='cd "$(xp "$1")/primates" || exit 3; shift; CM_PASSWORD_STDIN=1 ./manifest-push.sh "$@"'
+
+cmd_manifest() {
+  need_config
+  local sf; sf=$(secret_file) || exit $?
+  # shellcheck disable=SC2046
+  rsh "$(mhost)" "$MANIFEST" "$CM_DIR" $(all_images) < "$sf"
+}
+
+# $1 checkout, $2 since ("" = any), then "image:arch,arch" ...; reads with the host's primate-pull credential
+VERIFY='. "$(xp "$1")/primates/registry-lib.sh"; REG=$(cm_registry verify) || exit 2; since=$2; shift 2
+export DOCKER_CONFIG=$(cm_docker_config); bad=0
+for spec in "$@"; do
+  img=${spec%%:*} want=${spec#*:}
+  out=$(docker buildx imagetools inspect "$REG/codemonkeys/$img:latest" --format "{{json .Image}}" 2>&1) \
+    || { echo "  MISSING $img: $(printf "%s" "$out" | tail -1)"; bad=1; continue; }
+  printf "%s" "$out" | python3 -c "
+import json, sys
+img, want, since = sys.argv[1], set(sys.argv[2].split(\",\")), sys.argv[3]
+d = json.load(sys.stdin)
+d = d if any(\"/\" in k for k in d) else {\"linux/\" + d.get(\"architecture\", \"?\"): d}
+got = {k.split(\"/\")[1]: (v.get(\"created\") or \"\")[:19] for k, v in d.items() if k.split(\"/\")[1] != \"unknown\"}
+bad = [a for a in sorted(want) if a not in got] + [a + \" built \" + got[a] for a in sorted(want) if a in got and since and got[a] < since]
+print((\"  STALE \" if bad else \"  ok    \") + img.ljust(15) + \" \" + \"  \".join(a + \" \" + got[a] for a in sorted(got)) + ((\"   -- missing/old: \" + \", \".join(bad)) if bad else \"\"))
+sys.exit(1 if bad else 0)" "$img" "$want" "$since" || bad=1
+done
+exit $bad'
+
+cmd_verify() {
+  need_config
+  local since=""; [ "${1:-}" = --since ] && since=${2:?--since needs an ISO8601 time}
+  local specs=() img l arches
+  for img in $(all_images); do
+    arches=""
+    while read -r l; do [ -n "$l" ] && [[ " $(leg_images "$l") " == *" $img "* ]] && arches+="${arches:+,}$(leg_arch "$l")"; done < <(enabled)
+    specs+=("$img:$(tr ',' '\n' <<< "$arches" | sort -u | paste -sd, -)")
+  done
+  rsh "$(mhost)" "$VERIFY" "$CM_DIR" "$since" "${specs[@]}" < /dev/null || die "verify: some image is missing an arch or older than --since (above)"
+  echo "verify: every :latest has its arches${since:+, all built after $since}"
+}
+
+case "${1:-}" in
+  plan) cmd_plan ;;
+  preflight) shift; cmd_preflight "$@" ;;
+  sync) cmd_sync ;;
+  start) shift; cmd_start "$@" ;;
+  status) cmd_status ;;
+  manifest) cmd_manifest ;;
+  verify) shift; cmd_verify "$@" ;;
+  -h|--help|help) usage ;;
+  "") usage >&2; exit 2 ;;
+  *) echo "primate-refresh: unknown command '$1'" >&2; usage >&2; exit 2 ;;
+esac
