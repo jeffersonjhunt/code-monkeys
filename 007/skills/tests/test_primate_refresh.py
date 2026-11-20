@@ -48,6 +48,9 @@ def F(tmp_path: Path):
     (src / "primates" / "registry-lib.sh").write_text(
         'cm_registry() { sed -n "s/^CODEMONKEYS_REGISTRY=//p" "$HOME/.config/code-monkeys/registry.conf"; }\n'
         'cm_docker_config() { printf "%s\\n" "$HOME/.config/code-monkeys/docker"; }\n')
+    # the real publish scripts are mode 644 in git: the fakes are too, so a run as ./x.sh fails here as it did on the hosts
+    for f in ("build-push.sh", "manifest-push.sh"):
+        (src / "primates" / f).chmod(0o644)
     git(src, "add", "-A"); git(src, "commit", "-q", "-m", "init")
     origin = tmp_path / "origin.git"
     git(tmp_path, "clone", "-q", "--bare", str(src), str(origin))
@@ -292,12 +295,25 @@ def test_verify_checks_arches_and_since(F):
 def test_preflight_refuses_while_a_build_runs_and_never_counts_its_own_probe(F):
     # the probe's own command line holds the pattern; it must not count itself (it did, once: every host read "busy")
     assert run(F, "preflight").returncode == 0
-    p = subprocess.Popen(["bash", "-c", "sleep 30; true", "./build-push.sh"], start_new_session=True)  # "; true": no exec
+    # a real run's command line is "bash ./build-push.sh ..." (the runner, or the script's own shebang). Anything that
+    # merely MENTIONS the name -- this test's parent shell, an editor -- must not count (it did: the tests flaked)
+    d = F["tmp"] / "running"; d.mkdir()
+    (d / "build-push.sh").write_text("sleep 30\n")
+    p = subprocess.Popen(["bash", "./build-push.sh", "codemonkey"], cwd=d, start_new_session=True)
+    noise = subprocess.Popen(["bash", "-c", "sleep 30; true # ./build-push.sh mentioned only"], start_new_session=True)
     try:
         r = run(F, "preflight")
         assert r.returncode == 1 and "already running" in r.stdout, r.stdout + r.stderr
-    finally:
         os.killpg(p.pid, 9); p.wait()
+        r = run(F, "preflight")                       # only the mention is left: not a running build
+        assert r.returncode == 0, r.stdout + r.stderr
+    finally:
+        for q in (p, noise):
+            try:
+                os.killpg(q.pid, 9)
+            except ProcessLookupError:
+                pass
+            q.wait()
 
 
 def test_a_missing_checkout_is_named_as_such(F):
@@ -328,3 +344,24 @@ def test_a_leg_after_a_refused_one_is_judged_on_its_own(F):
     assert any(l.startswith("  REFUSED cpu-amd64") for l in lines)
     assert not any(l.startswith("  ok      cpu-amd64") for l in lines), r.stdout
     assert any(l.startswith("  ok      cpu-arm64") for l in lines), r.stdout
+
+
+def test_start_refuses_a_host_already_building_and_starts_nothing(F):
+    d = F["tmp"] / "running"; d.mkdir()
+    (d / "build-push.sh").write_text("sleep 30\n")
+    p = subprocess.Popen(["bash", "./build-push.sh", "codemonkey"], cwd=d, start_new_session=True)
+    try:
+        r = run(F, "start", "cpu-arm64", GD_REGISTRY_PASSWORD_FILE=F["secret"])
+        assert r.returncode == 1 and "already running" in r.stdout and "nothing was started" in r.stderr, r.stdout + r.stderr
+        assert not (F["home"] / "runs").exists()          # no run was started, no log written
+    finally:
+        os.killpg(p.pid, 9); p.wait()
+    r = run(F, "start", "cpu-arm64", GD_REGISTRY_PASSWORD_FILE=F["secret"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    wait_finished(F)
+
+
+def test_start_refuses_when_it_cannot_ask_a_host(F):
+    sh(F["tmp"] / "deadssh", 'echo "ssh: connect to host: No route to host" >&2; exit 255\n')
+    r = run(F, "start", "cpu-arm64", GD_REGISTRY_PASSWORD_FILE=F["secret"], PRIMATE_REFRESH_SSH=F["tmp"] / "deadssh")
+    assert r.returncode == 1 and "could not check" in r.stdout, r.stdout + r.stderr
