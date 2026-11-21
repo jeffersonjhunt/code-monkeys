@@ -103,6 +103,18 @@ claude.build:
 	cd ..; \
 	docker buildx build $(BUILD_ARGS) --build-arg IMAGE_NAME=claude -t claude:latest -f primates/claude.dockerfile .
 
+# embedded copies vasm from the last image that built it from source (upstream's download went away, 2026-11-20).
+# The registry is private, so the source image is pulled first with the primate-pull login: a build resolves a FROM
+# with your default docker login, which has none for the registry. The build then finds it locally.
+VASM_DIGEST := sha256:07e6c75999dc6323141bc5b8f5bacf9c80b0abcc241c2ea439be521c4a498d89
+.PHONY:
+embedded.build:
+	@. ./registry-lib.sh; reg=$$(cm_registry embedded.build) || exit 2; src="$$reg/codemonkeys/embedded@$(VASM_DIGEST)"; \
+	echo "Building embedded image (vasm from $$src)..."; \
+	DOCKER_CONFIG="$$(cm_docker_config)" docker pull -q "$$src" >/dev/null \
+	  || { echo "embedded.build: cannot pull $$src with the primate-pull login (run: primate-pull --login)" >&2; exit 1; }; \
+	docker buildx build $(BUILD_ARGS) --build-arg IMAGE_NAME=embedded --build-arg VASM_FROM="$$src" -t embedded:latest -f ./embedded.dockerfile .
+
 .PHONY:
 %.build:
 	echo $@; \
