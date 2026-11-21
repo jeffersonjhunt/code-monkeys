@@ -1,5 +1,10 @@
 # Changelog — primate-refresh
 
+## [1.0.2] - 2026-11-21
+
+- Rule 6: the `cuda-*` legs resolve their upstream versions at build time; a multi-arch `<name>:<version>` is
+  published only when both GPU legs got the same version (`manifest-push.sh` says so otherwise).
+
 ## [1.0.1] - 2026-11-20
 
 - `samba` leaves the default `cpu-amd64` images: the samba primate is retired (the fleet's shares are NFS + Kerberos).

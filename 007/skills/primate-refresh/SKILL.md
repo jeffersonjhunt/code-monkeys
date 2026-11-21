@@ -4,7 +4,7 @@ description: Rebuild the whole primate family and publish it to the fleet regist
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.0.1"
+  version: "1.0.2"
 ---
 
 # primate-refresh
@@ -88,6 +88,12 @@ can OOM either one.
 5. **Publishing `:latest` moves no deployment.** Consumers that pin a digest (a cluster's `cuda-vllm` or `nyckel`
    pins, for instance) keep running the old image until they are deliberately re-pinned. That is their change,
    not this skill's.
+6. **The `cuda-*` legs resolve their upstream versions when they build** (`primates/resolve-versions.py`, latest
+   stable release), so the two GPU legs can straddle an upstream release. `manifest-push.sh` then makes only
+   `:latest` for that image and says the arches disagree; no `<name>:<version>` is published. Report it, and rebuild
+   the stale leg. (A build can be pinned with an env var of the ARG's name on the build host, e.g.
+   `VLLM_VERSION=v0.34.0`; see `primates/CLAUDE.md` *Upstream versions* -- this skill does not set one.) A
+   resolution failure (GitHub rate limit, a non-exact pin) fails the leg before anything is built.
 
 ## Configuration
 

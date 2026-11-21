@@ -18,18 +18,26 @@ FROM ${BASE_CUDA_DEV_CONTAINER} AS build
 # (~1.5 GB larger than a Spark-only build). Override to "12.0 12.1+PTX" for a
 # slimmer Spark-only build.
 ARG TORCH_CUDA_ARCH_LIST="8.9 12.0 12.1+PTX"
-ARG VLLM_VERSION=v0.28.0
-# TORCH_VERSION follows vLLM's requirements/cuda.txt EXACTLY (v0.28.0 pins
-# torch==2.13.0); any other value conflicts with vLLM's resolver during the
-# pip step. The index stays cu130 (cu132 only ships 2.12.x; cu128/cu129 were
-# dropped in 2.13). Verify per bump that the index publishes that torch for
-# aarch64 — the first `pip install torch` step is the proof, nothing earlier.
-ARG TORCH_VERSION=2.13.0
+# Upstream versions are RESOLVED at build time, not pinned here: `make cuda-vllm.build` runs
+# primates/resolve-versions.py, which takes vLLM's latest stable GitHub release and the exact
+# torch/torchvision/torchaudio pins of that tag's requirements/cuda.txt (any other torch conflicts with
+# vLLM's resolver in the pip step), after checking the cu130 index publishes each for BOTH x86_64 and
+# aarch64. Empty defaults + the guard below: a bare `docker build` without the resolver fails at once.
+# The index stays cu130 (see primates/CLAUDE.md "CUDA version standard").
+ARG VLLM_VERSION=
+ARG TORCH_VERSION=
+ARG TORCHVISION_VERSION=
+ARG TORCHAUDIO_VERSION=
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV CUDA_HOME=/usr/local/cuda
 ENV PATH=/opt/venv/bin:${CUDA_HOME}/bin:${PATH}
+
+RUN for kv in "VLLM_VERSION=${VLLM_VERSION}" "TORCH_VERSION=${TORCH_VERSION}" \
+              "TORCHVISION_VERSION=${TORCHVISION_VERSION}" "TORCHAUDIO_VERSION=${TORCHAUDIO_VERSION}"; do \
+        [ -n "${kv#*=}" ] || { echo "cuda-vllm: ${kv%%=*} is empty -- build with 'make cuda-vllm.build' (primates/resolve-versions.py resolves it)" >&2; exit 1; }; \
+    done
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -48,15 +56,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip wheel setuptools
 
-# PyTorch must be present before building vLLM extensions. We pin the cu130
-# (CUDA 13.0) wheel index deliberately: it is the index that carries the
-# TORCH_VERSION vLLM pins above (cu132 only ships torch 2.12.x; cu128/cu129
-# were dropped in 2.13), and cu130 matches the cluster's CUDA 13.0 driver
+# PyTorch must be present before building vLLM extensions. torchvision and
+# torchaudio come from the same index in the same step, so all three are the
+# CUDA builds vLLM's cuda.txt pins (not whatever a later resolver picks). We
+# pin the cu130 (CUDA 13.0) wheel index deliberately: it publishes the torch
+# vLLM pins (the resolver checks both arches), and cu130 matches the cluster's CUDA 13.0 driver
 # (R580). The cu130 wheel runs fine on the CUDA 13.2.1 devel runtime base via
 # same-major minor-version compatibility (same pattern as
 # primates/cuda-comfy.dockerfile). PEP 440 makes torch==X+cu130 satisfy any
 # subsequent torch==X requirement.
-RUN pip install torch==${TORCH_VERSION} --index-url ${TORCH_INDEX}
+RUN pip install torch==${TORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} \
+        --index-url ${TORCH_INDEX}
 
 WORKDIR /opt/build
 RUN git clone --depth 1 --branch ${VLLM_VERSION} https://github.com/vllm-project/vllm.git
@@ -67,28 +77,18 @@ RUN git clone --depth 1 --branch ${VLLM_VERSION} https://github.com/vllm-project
 # any torch reinstall resolves to the cu130 wheel.
 RUN pip install --extra-index-url ${TORCH_INDEX} -r vllm/requirements/cuda.txt
 
-# vLLM's build requirements (requirements/build/cuda.txt, mirrored from
-# [build-system].requires) — must be present for the no-build-isolation
-# install of vllm itself. setuptools pinned <81. v0.28 added setuptools-rust:
-# setup.py imports it unconditionally (the 2026-08-30 build died on
-# "No module named 'setuptools_rust'"), but the Rust artifacts it describes —
-# the experimental vllm-rs frontend and vllm._rust_tool_parser (used only by
-# the MiniMax-M3 parser; hermes / qwen3_coder stay Python) — are declared
-# optional unless VLLM_REQUIRE_RUST_FRONTEND is set, so with no cargo in this
-# stage they are skipped with a warning, not a failure. Deliberate: we serve
-# the Python frontend. torch is already pinned above.
-RUN pip install \
-        "cmake>=3.26.1" \
-        ninja \
-        "packaging>=24.2" \
-        "setuptools>=77.0.3,<81.0.0" \
-        "setuptools-scm>=8" \
-        "setuptools-rust>=1.9.0" \
-        wheel \
-        "jinja2>=3.1.6" \
-        regex \
-        build \
-        "protobuf>=5.29.6,!=6.30.*,!=6.31.*,!=6.32.*,!=6.33.0.*,!=6.33.1.*,!=6.33.2.*,!=6.33.3.*,!=6.33.4.*"
+# vLLM's build requirements, from the tag's own requirements/build/cuda.txt
+# (mirrored from [build-system].requires) -- they must be present for the
+# no-build-isolation install of vllm itself. Read from the checkout rather
+# than copied here, because the version is resolved per build and a
+# hand-kept copy drifts (v0.34 raised setuptools to >=78.1.1). It pins the
+# same torch== installed above, which the +cu130 wheel satisfies (no
+# reinstall). setuptools-rust is in it: setup.py imports it unconditionally,
+# but the Rust frontend (vllm-rs) stays optional unless
+# VLLM_REQUIRE_RUST_FRONTEND is set (still so at v0.34.0), so with no cargo
+# in this stage it is skipped with a warning, not a failure. Deliberate: we
+# serve the Python frontend.
+RUN pip install --extra-index-url ${TORCH_INDEX} -r vllm/requirements/build/cuda.txt
 
 # Compile-tunables placed AFTER the multi-minute cached install steps so
 # future tweaks don't invalidate apt/torch/cuda.txt layers.
@@ -110,8 +110,13 @@ ENV MAX_JOBS=${MAX_JOBS}
 # Build vLLM with the explicit arch list so cutlass blobs come out as sm_121.
 RUN cd vllm && pip install . --no-build-isolation
 
+# ...and prove the venv holds what the labels will say it holds: a later pip
+# step that silently swapped torch/torchvision/torchaudio fails the build here.
 RUN python3 -c 'import vllm; print("vllm", vllm.__version__)' \
- && python3 -c 'import torch; print("torch", torch.__version__, "cuda:", torch.version.cuda)'
+ && python3 -c 'import torch; print("torch", torch.__version__, "cuda:", torch.version.cuda)' \
+ && python3 -c 'import sys; from importlib.metadata import version as v; \
+want = {"torch": "'"${TORCH_VERSION}"'", "torchvision": "'"${TORCHVISION_VERSION}"'", "torchaudio": "'"${TORCHAUDIO_VERSION}"'"}; \
+got = {k: v(k).split("+")[0] for k in want}; print("installed", got); sys.exit(0 if got == want else "label/install mismatch")'
 
 
 FROM ${CUDA_BASE} AS runtime

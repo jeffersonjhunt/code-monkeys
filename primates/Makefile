@@ -47,6 +47,8 @@ help:
 	@echo "  cuda-llama-cpp.build   Build llama.cpp (cross-GPU sm_89/120/121; requires NVIDIA kernel)"
 	@echo "  cuda-comfy.build       Build ComfyUI (cross-GPU; requires NVIDIA kernel)"
 	@echo "  cuda-vllm.build        Build vLLM with native sm_89/120/121 kernels (requires NVIDIA kernel)"
+	@echo "                         cuda-*: upstream versions are resolved at build time (resolve-versions.py);"
+	@echo "                         pin one with its build-arg name in the env, e.g. VLLM_VERSION=v0.33.1"
 	@echo "  spark-bench.build      Build LLM eval harness primate (build on x86 host; see 007/skills/spark-bench/)"
 	@echo "  upgrade                Upgrade all existing primate home volumes with latest dotfiles"
 	@echo "  <name>.upgrade         Upgrade a specific primate home volume"
@@ -71,20 +73,44 @@ cuda-base.build:
 	docker buildx build $(BUILD_ARGS) --build-arg CUDA_FLAVOR=runtime -t cuda-base:runtime -f cuda-base.dockerfile .
 	docker buildx build $(BUILD_ARGS) --build-arg CUDA_FLAVOR=devel   -t cuda-base:devel   -f cuda-base.dockerfile .
 
-.PHONY:
-cuda-llama-cpp.build: _nv_check cuda-base.build
-	echo "Building cuda-llama-cpp image..."
-	docker buildx build $(BUILD_ARGS) -t cuda-llama-cpp:latest --target full -f cuda-llama-cpp.dockerfile .
+# The three cuda-* GPU images RESOLVE their upstream versions at build time (PO 2026-11-21): resolve-versions.py
+# prints the --build-arg / --label lines (latest stable vLLM / llama.cpp / ComfyUI release and the torch family that
+# goes with it) and the build passes them verbatim, so the labels record exactly what the image got
+# (org.opencontainers.image.version + io.codemonkeys.<component>.version). _resolve.<img> is listed BEFORE
+# cuda-base.build (make runs prerequisites in order), so a failed resolution -- network, rate limit, an unparsable or
+# non-exact pin -- stops make with nothing built. The build reads only a file the resolve step of THIS run wrote
+# (make never reaches the recipe after a failed prerequisite). An env var pins one component:
+# `VLLM_VERSION=v0.33.1 make cuda-vllm.build`. CUDA_VERSION / UBUNTU_VERSION stay pinned in the dockerfiles.
+RESOLVED := .resolved
+PYTHON3 ?= python3
+
+# Explicit targets, not a `_resolve.%` pattern: make never searches implicit rules for a .PHONY target.
+.PHONY: _resolve.cuda-vllm _resolve.cuda-llama-cpp _resolve.cuda-comfy
+_resolve.cuda-vllm _resolve.cuda-llama-cpp _resolve.cuda-comfy:
+	@mkdir -p $(RESOLVED)
+	@$(PYTHON3) ./resolve-versions.py $(@:_resolve.%=%) > $(RESOLVED)/$(@:_resolve.%=%).args.tmp \
+	  || { echo "$(@:_resolve.%=%): version resolution FAILED -- nothing built" >&2; exit 1; }
+	@mv -f $(RESOLVED)/$(@:_resolve.%=%).args.tmp $(RESOLVED)/$(@:_resolve.%=%).args
+
+# $(call cuda_build,<img>,<extra docker args>): build <img> with its resolved arguments. A missing or empty file stops
+# the recipe -- it must never become a build with the dockerfile's empty defaults (whose guard would also stop it).
+define cuda_build
+	@args=$$(cat $(RESOLVED)/$(1).args) && [ -n "$$args" ] || { echo "$(1): no resolved versions -- nothing built" >&2; exit 1; }; \
+	echo "Building $(1) image..." && echo docker buildx build $(BUILD_ARGS) $$args -t $(1):latest $(2) -f $(1).dockerfile . && \
+	docker buildx build $(BUILD_ARGS) $$args -t $(1):latest $(2) -f $(1).dockerfile .
+endef
 
 .PHONY:
-cuda-comfy.build: _nv_check cuda-base.build
-	echo "Building cuda-comfy image..."
-	docker buildx build $(BUILD_ARGS) -t cuda-comfy:latest -f cuda-comfy.dockerfile .
+cuda-llama-cpp.build: _nv_check _resolve.cuda-llama-cpp cuda-base.build
+	$(call cuda_build,cuda-llama-cpp,--target full)
 
 .PHONY:
-cuda-vllm.build: _nv_check cuda-base.build
-	echo "Building cuda-vllm image..."
-	docker buildx build $(BUILD_ARGS) -t cuda-vllm:latest -f cuda-vllm.dockerfile .
+cuda-comfy.build: _nv_check _resolve.cuda-comfy cuda-base.build
+	$(call cuda_build,cuda-comfy,)
+
+.PHONY:
+cuda-vllm.build: _nv_check _resolve.cuda-vllm cuda-base.build
+	$(call cuda_build,cuda-vllm,)
 
 .PHONY:
 all: codemonkey.build $(addsuffix .build,$(TARGETS))
