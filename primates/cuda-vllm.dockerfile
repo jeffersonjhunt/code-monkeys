@@ -50,7 +50,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-pip \
         ca-certificates \
         curl \
+        libdw-dev \
     && rm -rf /var/lib/apt/lists/*
+# libdw-dev: vLLM >= 0.34's deepgemm extension (third-party deep_jit) includes elfutils/libdwfl.h;
+# without it the wheel build fails at deepgemm_C (seen 2026-11-21 on the first v0.34.0 build).
 
 # Relocatable venv at /opt/venv (same path in runtime stage so shebangs work).
 RUN python3 -m venv /opt/venv \
@@ -138,6 +141,7 @@ RUN apt-get update \
         libgomp1 \
         gcc \
         g++ \
+        libdw-dev \
     && apt autoremove -y \
     && apt clean -y \
     && rm -rf /tmp/* /var/tmp/* \
