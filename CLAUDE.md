@@ -39,7 +39,7 @@ make all FRESH=false        # Skip freshclam during codemonkey build (faster, no
 make cuda-base.build        # Shared CUDA base (cuda-base:runtime + cuda-base:devel); auto-built by the cuda-* targets
 make cuda-llama-cpp.build   # Requires an NVIDIA host — llama.cpp, cross-GPU sm_89/120/121
 make cuda-comfy.build       # Requires an NVIDIA host — ComfyUI, cross-GPU
-make cuda-vllm.build        # Requires an NVIDIA host — vLLM v0.28.0 source build, native sm_89/120/121 cutlass
+make cuda-vllm.build        # Requires an NVIDIA host — vLLM source build (latest stable release, resolved at build time), native sm_89/120/121 cutlass
 make cuda                   # Base + all standard + the three cuda-* GPU images
 make clean                  # Remove all built images
 ```
@@ -61,14 +61,14 @@ debian:13-slim → codemonkey → miniforge3 (miniforge3-env) → claude (claude
 nvidia/cuda:13.2.1 → cuda-base (runtime + devel flavors; nvtop, codemonkey user, cross-GPU arch defaults)
                        → cuda-llama-cpp (multi-stage: full/light/server; cross-GPU sm_89/120/121)
                        → cuda-comfy
-                       → cuda-vllm       (vLLM v0.28.0 source, native sm_89/120/121 cutlass — backs the spark-cluster, runs on the 4090s)
+                       → cuda-vllm       (vLLM latest-release source, native sm_89/120/121 cutlass — backs the spark-cluster, runs on the 4090s)
 
 alpine:3.21        → nyckel    (standalone, NOT from codemonkey — age + sops only; the engine behind `vault`)
 ```
 
 Miniforge3-derived images each get a conda environment (`<image>-env`) that is auto-activated at login. See `primates/CLAUDE.md` for details on adding this to new images.
 
-The codemonkey/miniforge3 chain is **arch-aware via runtime detection** (`uname -m`, `dpkg --print-architecture`) and **TARGETARCH** — the same dockerfiles build cleanly on both aarch64 (Mjolnir, primary dev) and x86_64 (intel-nuc.tworivers, used for `spark-bench`). The CUDA chain builds from `cuda-base`, whose arch defaults span sm_89 (RTX 4090), sm_120 (RTX 5090), and sm_121 (DGX Spark) so the family runs on x86 NVIDIA boxes as well as Spark. `cuda-vllm` now ships native sm_89 alongside sm_120/sm_121 (so it runs on the 4090s too); pass `--build-arg TORCH_CUDA_ARCH_LIST="12.0 12.1+PTX"` for a slimmer Spark-only build.
+The codemonkey/miniforge3 chain is **arch-aware via runtime detection** (`uname -m`, `dpkg --print-architecture`) and **TARGETARCH** — the same dockerfiles build cleanly on both aarch64 (Mjolnir, primary dev) and x86_64 (intel-nuc.tworivers, used for `spark-bench`). The three `cuda-*` images resolve their upstream versions (latest stable vLLM / llama.cpp / ComfyUI release + the matching torch) at build time via `primates/resolve-versions.py` and record them in OCI labels; CUDA 13.2.1 / Ubuntu 24.04 stay pinned (see `primates/CLAUDE.md` *Upstream versions*). The CUDA chain builds from `cuda-base`, whose arch defaults span sm_89 (RTX 4090), sm_120 (RTX 5090), and sm_121 (DGX Spark) so the family runs on x86 NVIDIA boxes as well as Spark. `cuda-vllm` now ships native sm_89 alongside sm_120/sm_121 (so it runs on the 4090s too); pass `--build-arg TORCH_CUDA_ARCH_LIST="12.0 12.1+PTX"` for a slimmer Spark-only build.
 
 ## Registry — published to the fleet registry (`codemonkeys/*`)
 

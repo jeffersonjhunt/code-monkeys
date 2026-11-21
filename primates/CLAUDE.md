@@ -15,7 +15,7 @@ make <name>.build           # Build a specific image, e.g. make claude.build
 make cuda-base.build        # Build the shared CUDA base (cuda-base:runtime + cuda-base:devel); auto-built by the cuda-* targets
 make cuda-llama-cpp.build   # Build llama.cpp, cross-GPU sm_89/120/121 (requires an NVIDIA host)
 make cuda-comfy.build       # Build ComfyUI, cross-GPU (requires an NVIDIA host)
-make cuda-vllm.build        # Build vLLM v0.28.0, native sm_89/120/121 cutlass (requires an NVIDIA host)
+make cuda-vllm.build        # Build vLLM (latest stable release, resolved at build time), native sm_89/120/121 cutlass (requires an NVIDIA host)
 make cuda                   # Build base + all standard + the three cuda-* GPU images
 make spark-bench.build      # Build the LLM-eval harness primate (build on x86 host — intel-nuc.tworivers — for SWE-Bench testbed compatibility)
 make all UNSAFE_SSL=true    # Build with SSL verification disabled (sets TAINTED_BUILD=true in images)
@@ -103,7 +103,7 @@ nvidia/cuda:13.2.1-{runtime,devel}-ubuntu24.04
 └── cuda-base        (shared CUDA base; one dockerfile, two flavors — cuda-base:runtime + cuda-base:devel. Adds nvtop, the codemonkey user, the sudo/zsh/git/curl floor, and cross-GPU arch defaults sm_89/sm_120/sm_121)
     ├── cuda-llama-cpp   (build stage on raw cuda devel; shipping stages on cuda-base:runtime — full/light/server; cross-GPU sm_89/120/121)
     ├── cuda-comfy       (cuda-base:runtime; ComfyUI node-based Stable Diffusion GUI, cross-GPU via PyTorch wheels)
-    └── cuda-vllm        (build stage on raw cuda devel; runtime stage on cuda-base:devel; vLLM v0.28.0 source build with native sm_89/120/121 cutlass — backs the spark-cluster, unblocks FP8 dense / NVFP4 MoE on Blackwell, and runs on the 4090s)
+    └── cuda-vllm        (build stage on raw cuda devel; runtime stage on cuda-base:devel; vLLM source build of the latest stable release with native sm_89/120/121 cutlass — backs the spark-cluster, unblocks FP8 dense / NVFP4 MoE on Blackwell, and runs on the 4090s)
 
 alpine:3.21
 └── nyckel           (age + sops ONLY — the fleet's SOPS/age secrets-ops tooling for the `hemlighet` repo. Deliberately NOT FROM codemonkey: a secrets image stays tiny + minimal-surface and builds on any host/arch with no base. Run containerized, never host-installed.)
@@ -111,11 +111,43 @@ alpine:3.21
 
 `cuda-base` is built in two flavors from a single `cuda-base.dockerfile` via the `CUDA_FLAVOR` build arg: `:runtime` (slim, for images that only run prebuilt binaries) and `:devel` (ships nvcc + headers, for images that JIT-compile CUDA at runtime). The three `cuda-*` `.build` Makefile targets list `cuda-base.build` as a prerequisite, so it is built automatically (and so does `build-push.sh`, which runs `make <img>.build`). Build stages of the multi-stage images stay on the raw `nvidia/cuda` devel image — they are throwaway, so only the shipping stages extend `cuda-base`.
 
+### Upstream versions: resolved at build time
+
+The three GPU primates do **not** hard-pin their upstream versions (PO decision 2026-11-21): every `make
+cuda-<img>.build` runs **`resolve-versions.py`** first (stdlib python3), which resolves the latest stable upstream
+release and prints the `--build-arg`/`--label` lines the build passes verbatim. The image records exactly what it got:
+`org.opencontainers.image.version` (the main upstream version) plus `io.codemonkeys.<component>.version` per
+component (`vllm`/`llama-cpp`/`comfyui`, `torch`, `torchvision`, `torchaudio`, `flashinfer`, `cuda`).
+
+| image | resolved | from |
+|---|---|---|
+| `cuda-vllm` | `VLLM_VERSION`; `TORCH_VERSION`, `TORCHVISION_VERSION`, `TORCHAUDIO_VERSION` (+ a `flashinfer` label) | GitHub `releases/latest` of vllm-project/vllm; that tag's `requirements/cuda.txt` — exact `==` pins only (anything else is refused), each checked on the cu130 index for **both** x86_64 and aarch64 cp312 |
+| `cuda-llama-cpp` | `LLAMA_CPP_VERSION` | `releases/latest` of ggml-org/llama.cpp (tags are `vX.Y.Z` since v1.0.0; were `bNNNNN`) |
+| `cuda-comfy` | `COMFYUI_VERSION`; `PYTORCH_VERSION`, `TORCHVISION_VERSION` | `releases/latest` of Comfy-Org/ComfyUI; the newest stable torch on cu130 with cp312 wheels for both arches; the torchvision of series `0.(m+15)` for torch `2.m` (pytorch/vision's compatibility table) whose own wheel metadata (PEP 658, from the index) accepts that torch |
+
+- **No fallback.** Network, rate limit, unparsable data, a non-exact pin, a missing arch: the resolver exits 1 with
+  nothing on stdout, and `make` stops **before `cuda-base.build`** — nothing is built. The dockerfiles' resolved ARGs
+  default **empty**, and each build's first `RUN` refuses an empty one, so a bare `docker build` without the
+  resolver fails at once. A final `RUN` checks the installed torch family equals the args (= the labels).
+- **Override = pin one build.** A non-empty env var (or `make` command-line variable) of the ARG's name wins and is
+  reported: `VLLM_VERSION=v0.33.1 make cuda-vllm.build`; values derived from it follow it (torch comes from that
+  tag's `cuda.txt`). `TORCHVISION_VERSION` is used by two images, so pin one build at a time. `GITHUB_TOKEN`/`GH_TOKEN`
+  lifts GitHub's 60/hour unauthenticated limit. Seams: `RESOLVE_GITHUB_API`, `RESOLVE_GITHUB_RAW`, `RESOLVE_TORCH_INDEX`.
+- **Tags.** `build-push.sh` pushes a labelled image as `<name>:<version>-<arch>` beside `:latest-<arch>`;
+  `manifest-push.sh` assembles a multi-arch `<name>:<version>` only when **both** arches carry the **same** version
+  (two legs run at different times and can straddle a release: then it says so and makes only `:latest` — rebuild
+  the stale leg, or pin both with the override).
+- **No torchaudio in `cuda-comfy`**: ComfyUI dropped it from `requirements.txt` (v0.46.0) and imports it nowhere. The
+  resolver refuses a ComfyUI that lists it again (the dockerfile must change first).
+- `make` writes the per-run record to `primates/.resolved/<img>.args` (gitignored).
+
 ### CUDA version standard
 
 The whole `cuda-*` family standardizes on **CUDA 13.2.1** (`CUDA_VERSION=13.2.1` in `cuda-base`/`cuda-llama-cpp`/`cuda-vllm`; `cuda-comfy` inherits it via `cuda-base`). Do **not** bump container toolkits to 13.3 yet: the DGX Spark cluster runs the **R580 / CUDA 13.0** appliance driver (`580.173.02` since the 2026-08-28 patch; was `580.142`), and while 13.2.1 and 13.3 containers both run on it via same-major minor-version compatibility, the CUDA 13.3 release notes flag that some Grace Blackwell (GB10) features require the R610 driver bundled with 13.3 — and these boxes are GB10. 13.2.1 is one driver branch above the host (R595); 13.3 is two (R610). Revisit 13.3 only after the appliance driver moves to R610+.
 
-PyTorch wheels stay on the **`cu130`** index (CUDA 13.0), not `cu132`: `TORCH_VERSION` follows the pin in vLLM's own `requirements/cuda.txt` exactly (v0.28.0 → `torch==2.13.0`) and cu130 is the index that publishes it — cu132 only ships 2.12.x, and cu128/cu129 were dropped in 2.13. cu130 also matches the cluster's CUDA 13.0 *driver* exactly; the wheels bundle their own CUDA runtime, so the index need not match the container toolkit minor. Per bump, verify the index actually publishes that torch for **aarch64** — the first `pip install torch` step is the proof, nothing earlier. (`cuda-comfy` pins its own `PYTORCH_VERSION`, currently 2.11.0, independently of vLLM's.)
+`CUDA_VERSION` and `UBUNTU_VERSION` **stay pinned** in the dockerfiles — the resolver reads and labels them, never resolves them.
+
+PyTorch wheels stay on the **`cu130`** index (CUDA 13.0), not `cu132`: `TORCH_VERSION` follows the pin in vLLM's own `requirements/cuda.txt` exactly (resolved per build; v0.34.0 → `torch==2.14.0`) and cu130 is the index that publishes it — when the torch line moves past cu130, the resolver's both-arch check refuses rather than build. cu130 also matches the cluster's CUDA 13.0 *driver* exactly; the wheels bundle their own CUDA runtime, so the index need not match the container toolkit minor. The resolver checks the index lists every torch-family wheel for **both** x86_64 and aarch64 before anything builds; the `pip install` step is still the final proof. (`cuda-comfy` resolves its own `PYTORCH_VERSION` — the newest both-arch stable torch — independently of vLLM's pin.)
 
 `cuda-vllm` keeps the `-devel` base at runtime (not `-runtime`) because FlashInfer and Triton JIT-compile CUDA kernels at first request — they need `nvcc`, `gcc`/`g++`, and `python3-dev` available inside the container. Its build parallelism (`MAX_JOBS`/`NVCC_THREADS`) defaults to Spark-sized (24/4 → 6 parallel ninja jobs, ~70–90 GB peak on a 121 GB DGX Spark); override both to a small equal value (e.g. `--build-arg MAX_JOBS=6 --build-arg NVCC_THREADS=6`) when building on a low-RAM host like the 30 GB 4090 boxes.
 

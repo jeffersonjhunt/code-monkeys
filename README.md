@@ -91,9 +91,9 @@ alpine:3.21        → nyckel    (standalone — age + sops only)
 | **minion** | Bare codemonkey extension (general-purpose runner) |
 | **nyckel** | Standalone (from `alpine:3.21`, not codemonkey) — age + sops only; the containerized secrets-ops tooling behind `vault` and the `bin/{sops,age,age-keygen}` shims |
 | **cuda-base** | Shared CUDA base for the GPU images (one dockerfile, two flavors — `cuda-base:runtime` + `cuda-base:devel`). Adds `nvtop`, the codemonkey user, and cross-GPU arch defaults (sm_89 RTX 4090 / sm_120 RTX 5090 / sm_121 DGX Spark) so the family runs on x86 NVIDIA boxes as well as Spark |
-| **cuda-llama-cpp** | llama.cpp for NVIDIA GPUs (from `cuda-base`; cross-GPU default arch sm_89/120/121) |
-| **cuda-comfy** | ComfyUI for NVIDIA GPUs (from `cuda-base:runtime`; cross-GPU via PyTorch wheels) |
-| **cuda-vllm** | vLLM v0.28.0 source build with native sm_89/120/121 cutlass (runtime from `cuda-base:devel`) — backs the spark-cluster, unblocks FP8 dense / NVFP4 MoE that crashes on upstream `vllm/vllm-openai`, and runs on the 4090s |
+| **cuda-llama-cpp** | llama.cpp for NVIDIA GPUs, latest stable release resolved at build time (from `cuda-base`; cross-GPU default arch sm_89/120/121) |
+| **cuda-comfy** | ComfyUI for NVIDIA GPUs, latest stable release + newest both-arch cu130 torch resolved at build time (from `cuda-base:runtime`; cross-GPU via PyTorch wheels) |
+| **cuda-vllm** | vLLM source build of the latest stable release (resolved at build time, recorded in OCI labels) with native sm_89/120/121 cutlass (runtime from `cuda-base:devel`) — backs the spark-cluster, unblocks FP8 dense / NVFP4 MoE that crashes on upstream `vllm/vllm-openai`, and runs on the 4090s |
 
 ### Building
 

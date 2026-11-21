@@ -6,6 +6,22 @@
 ARG CUDA_BASE=cuda-base:runtime
 FROM ${CUDA_BASE}
 
+# Upstream versions are RESOLVED at build time, not pinned here: `make cuda-comfy.build` runs
+# primates/resolve-versions.py -- ComfyUI's latest stable GitHub release, and the newest stable torch on
+# the cu130 index with cp312 wheels for BOTH x86_64 and aarch64, with the torchvision that matches it
+# (series 0.(m+15) for torch 2.m, and the wheel's own metadata must accept that torch). No torchaudio:
+# ComfyUI dropped it from requirements.txt (v0.46.0) and imports it nowhere; the resolver refuses a
+# ComfyUI that lists it again. Empty defaults + the guard below: a bare `docker build` fails at once.
+ARG COMFYUI_VERSION=
+ARG PYTORCH_VERSION=
+ARG TORCHVISION_VERSION=
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
+
+RUN for kv in "COMFYUI_VERSION=${COMFYUI_VERSION}" "PYTORCH_VERSION=${PYTORCH_VERSION}" \
+              "TORCHVISION_VERSION=${TORCHVISION_VERSION}"; do \
+        [ -n "${kv#*=}" ] || { echo "cuda-comfy: ${kv%%=*} is empty -- build with 'make cuda-comfy.build' (primates/resolve-versions.py resolves it)" >&2; exit 1; }; \
+    done
+
 RUN apt-get update \
     && apt-get install -y \
     python3 \
@@ -21,20 +37,18 @@ RUN apt-get update \
 
 WORKDIR /app
 
-ARG COMFYUI_VERSION=v0.34.2
-# torch stays 2.11.0: torchaudio froze at 2.11 (maintenance mode) and its cu130 wheel
-# pins torch==2.11, so the 2.13 line the vLLM stack moved to is unreachable here
-# until torchaudio is dropped or unfrozen. App-level parity only.
 RUN git clone --branch ${COMFYUI_VERSION} --depth 1 https://github.com/Comfy-Org/ComfyUI.git .
 
-ARG PYTORCH_VERSION=2.11.0
-ARG TORCHVISION_VERSION=0.26.0
-ARG TORCHAUDIO_VERSION=2.11.0
 RUN pip install --break-system-packages \
-    torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} \
-    --index-url https://download.pytorch.org/whl/cu130
+    torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} \
+    --index-url ${TORCH_INDEX}
 
 RUN pip install --break-system-packages -r requirements.txt
+
+# The labels say which torch/torchvision this image holds: fail the build if requirements.txt swapped them.
+RUN python3 -c 'import sys; from importlib.metadata import version as v; \
+want = {"torch": "'"${PYTORCH_VERSION}"'", "torchvision": "'"${TORCHVISION_VERSION}"'"}; \
+got = {k: v(k).split("+")[0] for k in want}; print("installed", got); sys.exit(0 if got == want else "label/install mismatch")'
 
 RUN chown -R codemonkey:codemonkey /app
 

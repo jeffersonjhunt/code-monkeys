@@ -29,3 +29,5 @@ project-output/
 # README.md. Machines predating the SOPS+age migration still have these.
 *.vault
 .vault-synced
+# cuda-* build: the per-run record of resolve-versions.py output (primates/Makefile), never committed
+primates/.resolved/

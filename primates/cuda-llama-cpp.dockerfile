@@ -16,11 +16,18 @@ FROM ${BASE_CUDA_DEV_CONTAINER} AS build
 # slimmer, faster single-target build.
 ARG CUDA_DOCKER_ARCH=89;120;121
 
-# Clone llama.cpp at build time
-ARG LLAMA_CPP_VERSION=b10679
+# The llama.cpp release is RESOLVED at build time, not pinned here: `make cuda-llama-cpp.build` runs
+# primates/resolve-versions.py (GitHub releases/latest of ggml-org/llama.cpp). Empty default + the
+# guard below: a bare `docker build` without the resolver fails at once. Tags moved from bNNNNN to
+# vX.Y.Z at v1.0.0.
+ARG LLAMA_CPP_VERSION=
 
+RUN [ -n "${LLAMA_CPP_VERSION}" ] || { echo "cuda-llama-cpp: LLAMA_CPP_VERSION is empty -- build with 'make cuda-llama-cpp.build' (primates/resolve-versions.py resolves it)" >&2; exit 1; }
+
+# libssl-dev: LLAMA_OPENSSL (HTTPS for -hf downloads) is on by default; LLAMA_CURL is deprecated, so
+# libcurl is no longer what upstream builds against (its .devops/cuda.Dockerfile installs libssl-dev).
 RUN apt-get update && \
-    apt-get install -y build-essential cmake python3 python3-pip git libcurl4-openssl-dev libgomp1 && \
+    apt-get install -y build-essential cmake python3 python3-pip git libssl-dev libgomp1 && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -30,19 +37,28 @@ WORKDIR /app
 RUN git clone https://github.com/ggml-org/llama.cpp.git . && \
     git checkout ${LLAMA_CPP_VERSION}
 
-# Build with explicit CUDA architecture for DGX Spark
+# Build with explicit CUDA architecture for DGX Spark. A vX.Y.Z release tag is built with
+# LLAMA_BUILD_IS_DEV=OFF, as upstream's CMakeLists asks ("set this to OFF when making a release from a
+# release tag"), so the binaries report 1.0.0, not 1.0.0-dev. Tests are not built (upstream's docker
+# build skips them too; nothing here runs them).
 RUN if [ "${CUDA_DOCKER_ARCH}" != "default" ]; then \
     export CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=${CUDA_DOCKER_ARCH}"; \
     fi && \
-    cmake -B build -DGGML_CUDA=ON -DCMAKE_EXE_LINKER_FLAGS="-lcuda" ${CMAKE_ARGS} && \
+    if echo "${LLAMA_CPP_VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then \
+    CMAKE_ARGS="${CMAKE_ARGS} -DLLAMA_BUILD_IS_DEV=OFF"; \
+    fi && \
+    cmake -B build -DGGML_CUDA=ON -DLLAMA_BUILD_TESTS=OFF -DCMAKE_EXE_LINKER_FLAGS="-lcuda" ${CMAKE_ARGS} && \
     cmake --build build -j$(nproc)
 
 RUN mkdir -p /app/lib && \
     find build -name "*.so*" -exec cp -P {} /app/lib \;
 
+# conversion/: convert_hf_to_gguf.py imports its model classes from it (`from conversion import ...`);
+# without it `tools.sh --convert` dies on ImportError. Upstream's .devops/cuda.Dockerfile copies it too.
 RUN mkdir -p /app/full \
     && cp build/bin/* /app/full \
     && cp *.py /app/full \
+    && cp -r conversion /app/full \
     && cp -r gguf-py /app/full \
     && cp -r requirements /app/full \
     && cp requirements.txt /app/full \
