@@ -172,3 +172,49 @@ def test_the_retired_ecr_entries_go_credhelpers_and_auths_and_nothing_else_is_re
     assert (f.stat().st_ino, f.stat().st_mtime_ns) == (st.st_ino, st.st_mtime_ns), "no rewrite when nothing changes"
     for script in ("setup", "primates/upgrade-home.sh"):
         assert "cm_drop_ecr_entries" in (REPO / script).read_text(), script
+
+
+# --- embedded: vasm comes from the last image that built it (upstream's download went away 2026-11-20) -------------
+
+VASM_DIGEST = "sha256:07e6c75999dc6323141bc5b8f5bacf9c80b0abcc241c2ea439be521c4a498d89"
+
+
+def make_embedded(e):
+    return run(["make", "-s", "-C", str(REPO / "primates"), "embedded.build"], e)
+
+
+def test_embedded_without_a_registry_exits_2_before_docker(env):
+    t, home, e = env
+    rc, out = make_embedded(e)
+    assert rc != 0 and "no registry configured" in out, out
+    assert not (t / "calls").exists(), (t / "calls").read_text()
+
+
+def test_embedded_pulls_the_pinned_vasm_image_with_the_pull_login_then_builds_with_it(env):
+    t, home, e = env
+    conf(home)
+    d = home / ".config" / "code-monkeys" / "docker"; d.mkdir(parents=True)
+    (d / "config.json").write_text('{"auths": {"x": {"auth": "eA=="}}}')
+    rc, out = make_embedded(e)
+    assert rc == 0, out
+    calls = (t / "calls").read_text().splitlines()
+    src = f"{REG}/codemonkeys/embedded@{VASM_DIGEST}"
+    assert calls[0] == f"pull -q {src} cfg={d}", calls          # the pull uses the primate-pull login
+    assert calls[1].startswith("buildx build") and f"VASM_FROM={src}" in calls[1] and "-t embedded:latest" in calls[1]
+    assert "cfg=none" in calls[1]                                # the build keeps the caller's own docker config
+
+
+def test_embedded_stops_when_the_vasm_image_cannot_be_pulled(env):
+    t, home, e = env
+    conf(home)                                                  # a registry, but no primate-pull login
+    rc, out = make_embedded(e)
+    assert rc != 0 and "primate-pull --login" in out, out
+    assert not any(c.startswith("buildx") for c in (t / "calls").read_text().splitlines())
+
+
+def test_embedded_dockerfile_downloads_nothing_and_names_no_host():
+    s = (REPO / "primates" / "embedded.dockerfile").read_text()
+    assert "curl" not in s and "hasenbraten" not in s.split("went away")[1]     # only the history comment names it
+    assert "ARG VASM_FROM" in s and "COPY --from=vasm /usr/local/bin/vasm6502_oldstyle" in s
+    assert "tworivers" not in s
+    assert VASM_DIGEST in (REPO / "primates" / "Makefile").read_text()
