@@ -64,7 +64,6 @@ nvidia/cuda:13.2.1 → cuda-base (runtime + devel flavors; nvtop, codemonkey use
                        → cuda-vllm       (vLLM v0.28.0 source, native sm_89/120/121 cutlass — backs the spark-cluster, runs on the 4090s)
 
 alpine:3.21        → nyckel    (standalone, NOT from codemonkey — age + sops only; the engine behind `vault`)
-debian:trixie-slim → samba     (standalone, NOT from codemonkey — file-server daemon with the macOS/Time-Machine VFS modules)
 ```
 
 Miniforge3-derived images each get a conda environment (`<image>-env`) that is auto-activated at login. See `primates/CLAUDE.md` for details on adding this to new images.

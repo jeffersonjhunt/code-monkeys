@@ -120,12 +120,12 @@ def test_the_config_file_is_read_and_env_wins(F):
     assert "from-file" in r.stdout and "armbox" in r.stdout and "file-arm" not in r.stdout   # env CPU_ARM64_HOST wins
 
 
-def test_plan_defaults_spark_bench_and_samba_to_amd64_only(F):
+def test_plan_defaults_spark_bench_to_amd64_only_and_samba_is_retired(F):
     r = run(F, "plan", CPU_AMD64_HOST="x86box")
     lines = r.stdout.splitlines()
     amd = next(l for l in lines if l.strip().startswith("cpu-amd64"))
     arm = next(l for l in lines if l.strip().startswith("cpu-arm64"))
-    assert "spark-bench" in amd and "samba" in amd
+    assert "spark-bench" in amd and "samba" not in amd           # samba retired 2026-11-20
     assert "spark-bench" not in arm and "samba" not in arm and "nyckel" in arm and "rust" in arm
 
 
@@ -267,7 +267,7 @@ def test_manifest_names_every_leg_image_once_with_the_secret_on_stdin(F):
     names, stdin = logged(F, "manifest-push").strip().split("|")
     assert stdin == SECRET and SECRET not in logged(F, "argv")
     words = names.split()
-    assert len(words) == len(set(words)) and "samba" in words and "nyckel" in words
+    assert len(words) == len(set(words)) and "samba" not in words and "nyckel" in words
 
 
 def write_it(F, img, plats):

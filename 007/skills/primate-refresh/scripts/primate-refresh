@@ -51,7 +51,7 @@ for v in "${!ENVSET[@]}"; do printf -v "$v" '%s' "${ENVSET[$v]}"; done
 
 CHAIN="codemonkey minion embedded rust miniforge3 lamp huggingface claude opencode aichat kiro"
 : "${CM_REF:=origin/master}" "${LOG_DIR:=.cache/primate-refresh}"
-: "${CPU_AMD64_IMAGES:=$CHAIN spark-bench nyckel samba}"   # spark-bench + samba are amd64-only
+: "${CPU_AMD64_IMAGES:=$CHAIN spark-bench nyckel}"   # spark-bench is amd64-only
 : "${CPU_ARM64_IMAGES:=$CHAIN nyckel}"
 : "${GPU_AMD64_IMAGES:=cuda-comfy cuda-llama-cpp cuda-vllm}" "${GPU_ARM64_IMAGES:=cuda-comfy cuda-llama-cpp cuda-vllm}"
 : "${CPU_AMD64_BUILD_ARGS:=}" "${CPU_ARM64_BUILD_ARGS:=}" "${GPU_ARM64_BUILD_ARGS:=}"

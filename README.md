@@ -73,7 +73,6 @@ nvidia/cuda:13.2.1 → cuda-base → cuda-llama-cpp  (multi-stage: full/light/se
                               → cuda-vllm       (vLLM with native sm_89/120/121 cutlass)
 
 alpine:3.21        → nyckel    (standalone — age + sops only)
-debian:trixie-slim → samba     (standalone — file-server daemon)
 ```
 
 | Image | Purpose |
@@ -91,7 +90,6 @@ debian:trixie-slim → samba     (standalone — file-server daemon)
 | **huggingface** | Adds python3 venv and huggingface-cli |
 | **minion** | Bare codemonkey extension (general-purpose runner) |
 | **nyckel** | Standalone (from `alpine:3.21`, not codemonkey) — age + sops only; the containerized secrets-ops tooling behind `vault` and the `bin/{sops,age,age-keygen}` shims |
-| **samba** | Standalone (from `debian:trixie-slim`) — Samba file-server daemon with the macOS/Time-Machine VFS modules |
 | **cuda-base** | Shared CUDA base for the GPU images (one dockerfile, two flavors — `cuda-base:runtime` + `cuda-base:devel`). Adds `nvtop`, the codemonkey user, and cross-GPU arch defaults (sm_89 RTX 4090 / sm_120 RTX 5090 / sm_121 DGX Spark) so the family runs on x86 NVIDIA boxes as well as Spark |
 | **cuda-llama-cpp** | llama.cpp for NVIDIA GPUs (from `cuda-base`; cross-GPU default arch sm_89/120/121) |
 | **cuda-comfy** | ComfyUI for NVIDIA GPUs (from `cuda-base:runtime`; cross-GPU via PyTorch wheels) |

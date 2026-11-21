@@ -20,7 +20,7 @@ trap 'exit 130' INT TERM HUP        # -> the EXIT trap: the login is shredded on
 export DOCKER_CONFIG="$PUSHCFG"      # imagetools inspect + create both talk to the registry, nothing else here
 
 # The default sweep. Deliberately excluded, publish these by name instead:
-#   nyckel, samba  — standalone primates, published explicitly (see primates/CLAUDE.md)
+#   nyckel         — a standalone primate, published explicitly (see primates/CLAUDE.md)
 #   cuda-base      — ships :runtime + :devel, has no :latest to assemble
 #   cuda-vllm      — an hours-long GPU build, published deliberately: `./manifest-push.sh cuda-vllm`
 #                    (the primate-refresh skill names it, with every other image its legs built)

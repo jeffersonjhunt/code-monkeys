@@ -1,5 +1,9 @@
 # Changelog — primate-refresh
 
+## [1.0.1] - 2026-11-20
+
+- `samba` leaves the default `cpu-amd64` images: the samba primate is retired (the fleet's shares are NFS + Kerberos).
+
 ## [1.0.0] - 2026-11-20
 
 - New skill: rebuild and publish the whole primate family multi-arch by driving `primates/build-push.sh` and
