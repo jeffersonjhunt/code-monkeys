@@ -58,10 +58,11 @@
 #                     a legacy ~/hemlighet clone if one already exists there.
 #   VAULT_ADMIN_KEY   passphrase-encrypted offline admin age identity used by
 #                     `show`/`wrap-admin`. Default: ~/.config/sops/age/admin.key.age.
+#   HEMLIGHET_URL     where to clone hemlighet from, for the hint below (this public repo names no host): the
+#                     hemlighet repo on the fleet's Gitea. CodeCommit is retired (2026-11).
 #
 # New-machine setup:
-#   git clone ssh://git-codecommit.us-east-1.amazonaws.com/v1/repos/hemlighet \
-#     ~/.local/share/hemlighet
+#   git clone "$HEMLIGHET_URL" ~/.local/share/hemlighet       # the hemlighet repo on the fleet's Gitea
 #   mkdir -p ~/.config/sops/age && cd ~/.config/sops/age \
 #     && age-keygen -o keys.txt && chmod 600 keys.txt          # bin/ shim
 #   # add the printed public key to the code-monkeys/personal rule in
@@ -177,7 +178,7 @@ _require_hl() {
   if [[ ! -d "$HL/.git" || ! -f "$HL/.sops.yaml" ]]; then
     echo "Error: hemlighet clone not found at $HL" >&2
     echo "  mkdir -p $(dirname "$HL")" >&2
-    echo "  git clone ssh://git-codecommit.us-east-1.amazonaws.com/v1/repos/hemlighet $HL" >&2
+    echo "  git clone ${HEMLIGHET_URL:-<the hemlighet repo URL on the fleet Gitea>} $HL" >&2
     if [[ -d "$HOME/hemlighet" && "$HL" != "$HOME/hemlighet" ]]; then
       echo "  (or move the legacy clone: mv $HOME/hemlighet $HL)" >&2
     fi
