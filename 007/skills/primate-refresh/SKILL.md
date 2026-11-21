@@ -4,7 +4,7 @@ description: Rebuild the whole primate family and publish it to the fleet regist
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.0.0"
+  version: "1.0.1"
 ---
 
 # primate-refresh
@@ -24,7 +24,7 @@ registry is each build host's own `~/.config/code-monkeys/registry.conf` (`prima
 
 | leg | default images | notes |
 |---|---|---|
-| `cpu-amd64` | the chain + `spark-bench`, `nyckel`, `samba` | `spark-bench` and `samba` are amd64-only |
+| `cpu-amd64` | the chain + `spark-bench`, `nyckel` | `spark-bench` is amd64-only |
 | `cpu-arm64` | the chain + `nyckel` | |
 | `gpu-amd64` | `cuda-comfy cuda-llama-cpp cuda-vllm` | default `BUILD_ARGS=--build-arg MAX_JOBS=6 --build-arg NVCC_THREADS=6` (a ~30 GB box); needs ≥ 20 GiB available |
 | `gpu-arm64` | `cuda-comfy cuda-llama-cpp cuda-vllm` | a GB10: `cuda-vllm` peaks at ~70–90 GB with its default 24/4 parallelism; needs ≥ 90 GiB available |
@@ -57,7 +57,7 @@ All commands run from wherever this skill is installed (a primate is fine: every
    hours. Use a background waiter, not a tight loop.
 6. **Manifest** once every leg has `FINISHED rc=0`: `<wrapper> scripts/primate-refresh manifest`. It runs
    `manifest-push.sh` on `MANIFEST_HOST` (default the amd64 CPU host) for every image of every leg. That includes
-   `cuda-vllm`, `nyckel` and `samba`, which `manifest-push.sh`'s own default sweep leaves out.
+   `cuda-vllm` and `nyckel`, which `manifest-push.sh`'s own default sweep leaves out.
 7. **Verify**: `scripts/primate-refresh verify --since <the start time, ISO8601>`. Every image's `:latest` must
    carry each arch its legs build, each built after `--since`. It reads with the host's pull-only credential
    (`primate-pull --login`). Report the table to the user.

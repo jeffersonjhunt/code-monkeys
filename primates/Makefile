@@ -2,10 +2,10 @@
 
 # What `make all` builds, in dependency order (codemonkey is built first, separately).
 # spark-bench is deliberately absent: it is x86-only and built on its own host.
-TARGETS := minion embedded rust miniforge3 claude opencode aichat kiro lamp huggingface nyckel samba
+TARGETS := minion embedded rust miniforge3 claude opencode aichat kiro lamp huggingface nyckel
 
 # What `make upgrade` syncs dotfiles into. NOT $(TARGETS): spark-bench has a home volume even
-# though `all` does not build it here, and nyckel/samba have none (neither is codemonkey-based,
+# though `all` does not build it here, and nyckel has none (it is not codemonkey-based,
 # so there is nothing to sync). Different question, different list.
 UPGRADE_TARGETS := codemonkey minion embedded rust miniforge3 claude opencode aichat kiro lamp huggingface spark-bench
 
@@ -43,7 +43,6 @@ help:
 	@echo "  huggingface.build      Build Hugging Face environment (python3 venv, hf cli)"
 	@echo "  minion.build           Build minion (bare codemonkey extension)"
 	@echo "  nyckel.build           Build nyckel (Alpine secrets-ops primate: age + sops)"
-	@echo "  samba.build            Build samba (Debian file-server primate: maintained Samba + macOS/TM VFS)"
 	@echo "  cuda-base.build        Build the shared CUDA base (cuda-base:runtime + cuda-base:devel)"
 	@echo "  cuda-llama-cpp.build   Build llama.cpp (cross-GPU sm_89/120/121; requires NVIDIA kernel)"
 	@echo "  cuda-comfy.build       Build ComfyUI (cross-GPU; requires NVIDIA kernel)"

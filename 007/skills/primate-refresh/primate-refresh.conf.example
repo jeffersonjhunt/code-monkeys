@@ -21,8 +21,8 @@ CPU_ARM64_HOST=arm-builder.example
 #GPU_AMD64_HOST=x86-gpu.example
 #GPU_ARM64_HOST=arm-gpu.example
 
-# Images per leg (defaults shown). spark-bench and samba are amd64-only.
-#CPU_AMD64_IMAGES="codemonkey minion embedded rust miniforge3 lamp huggingface claude opencode aichat kiro spark-bench nyckel samba"
+# Images per leg (defaults shown). spark-bench is amd64-only.
+#CPU_AMD64_IMAGES="codemonkey minion embedded rust miniforge3 lamp huggingface claude opencode aichat kiro spark-bench nyckel"
 #CPU_ARM64_IMAGES="codemonkey minion embedded rust miniforge3 lamp huggingface claude opencode aichat kiro nyckel"
 #GPU_AMD64_IMAGES="cuda-comfy cuda-llama-cpp cuda-vllm"
 #GPU_ARM64_IMAGES="cuda-comfy cuda-llama-cpp cuda-vllm"
