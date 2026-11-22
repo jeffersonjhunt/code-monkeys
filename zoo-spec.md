@@ -258,12 +258,16 @@ both visible and actionable, keeping all registry knowledge in `primate-pull` so
   first frame is on screen** (so the list is never hidden while it blocks) and again on demand with
   `C` — never every refresh, so the registry is not polled each tick. Absent `primate-pull` on PATH
   (`ZOO_PRIMATE_PULL` is the seam) the feature is simply off.
-- **`u` rolls the selected primate onto the newest image**, after the same `y/n` confirm as `x`. For a
-  session it force-pulls, then stops the old container (the `<image>-home` volume persists) and
-  recreates it through the §7.2 launchers in a new window; for a foreground primate it only pulls (the
-  running shell is left alone — relaunch to use it). The pull happens **first**, so a failed pull never
-  leaves a session removed with nothing to replace it. The §7.3 re-inspect-before-acting and the
-  own-container guard still hold.
+- **`u` rolls the selected primate onto the newest image**, after a confirm. For a session it
+  force-pulls, then stops the old container (the `<image>-home` volume persists) and recreates it
+  through the §7.2 launchers **in the session's own workspace** — the host directory is read from the
+  old container's mount before the stop, not taken from zoo's launch dir (v0.6.1) — in a new window;
+  for a foreground primate it only pulls (the running shell is left alone — relaunch to use it). The
+  pull happens **first**, so a failed pull never leaves a session removed with nothing to replace it.
+  The §7.3 re-inspect-before-acting and the own-container guard still hold.
+- **The confirm (kill and update alike) answers only to `y` (yes) or `n`/`Esc`/`q` (no); any other key
+  is ignored and the dialog stays open**, and the dialog states those keys — so a stray press never
+  silently cancels (v0.6.1; before, any key cancelled and left users guessing).
 - The decisions are pure, unit-tested functions (`check_updates`, `update_action`, the `_cells` mark);
   the startup flag, `C` and the `u` roll are covered end to end by a tty test driving a stub
   `primate-pull`.

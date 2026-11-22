@@ -38,7 +38,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 # Where the daemon's socket usually is. macOS Docker Desktop keeps the real one under ~/.docker
 # and normally symlinks the /var/run path to it; native Linux has only the /var/run one.
@@ -667,8 +667,20 @@ def update_action(row: Optional[Row], updates: Dict[str, str]) -> Tuple[str, str
 def confirm_update_text(row: Row, act: str) -> str:
     if act == "roll":
         return (f"Update {row.name}? Stop it, pull the newest {row.image}, and start a fresh "
-                f"session on it (the {row.image}-home volume is kept).")
+                f"session on it (same workspace; the {row.image}-home volume is kept).")
     return f"Pull the newest {row.image}? Relaunch your {row.image} primate to use it."
+
+
+WORKSPACE_DEST = "/home/codemonkey/workspace"   # where the launchers bind $(pwd) (§7.2)
+
+
+def workspace_mount(doc: dict) -> Optional[str]:
+    """The host directory a session's workspace is bound from, so recreating it mounts the SAME
+    directory, not zoo's own launch dir. None if there is no workspace mount (e.g. --no-workspace)."""
+    for m in (doc.get("Mounts") or []):
+        if m.get("Destination") == WORKSPACE_DEST and m.get("Source"):
+            return m["Source"]
+    return None
 
 
 # --------------------------------------------------------------------------- tmux
@@ -1559,19 +1571,23 @@ class View:
             return self.handle_workdir(key, now)
         if self.confirm is not None:
             row, _, kind = self.confirm
-            self.confirm = None
-            if key != ord("y"):
+            if key in (ord("y"), ord("Y")):
+                self.confirm = None
+                if kind == "update":
+                    self.do_update(row, now)
+                else:
+                    try:
+                        self.say(kill(self.mon._docker, row, self.self_id), now)
+                    except Refusal as exc:
+                        self.say(f"refused: {exc}", now)
+                    except DockerError as exc:
+                        self.say(f"failed: {exc}", now)
+                    self.tick(now)
+            elif key in (ord("n"), ord("N"), 27, ord("q")):   # the explicit "no" answers
+                self.confirm = None
                 self.say(("cancelled" if kind == "update" else "kept") + f" {row.kind} {row.name}", now)
-            elif kind == "update":
-                self.do_update(row, now)
-            else:
-                try:
-                    self.say(kill(self.mon._docker, row, self.self_id), now)
-                except Refusal as exc:
-                    self.say(f"refused: {exc}", now)
-                except DockerError as exc:
-                    self.say(f"failed: {exc}", now)
-                self.tick(now)
+            # any other key is ignored and the confirm stays open — y/n/Esc are the only answers, so a
+            # stray keypress never silently cancels (review: the old "any key cancels" confused users).
             return None
         n = len(self.mon.rows)
         if key == ord("q"):
@@ -1847,7 +1863,13 @@ class View:
             self.say(f"pulled {row.image}; relaunch your primate to use it", now)
             self.dirty = True
             return
-        # a session: stop the old container (the home volume persists), then recreate on the new image
+        # a session: keep its workspace mount (read it BEFORE the stop removes the container), then
+        # stop (the home volume persists) and recreate anew.
+        cwd = None
+        try:
+            cwd = workspace_mount(self.mon._docker.inspect(row.id))
+        except DockerError:
+            pass
         try:
             self.say(kill(self.mon._docker, row, self.self_id), now)
         except Refusal as exc:
@@ -1857,7 +1879,7 @@ class View:
             self.say(f"stop failed: {exc}", now)
             return
         try:
-            self.launch(row.kind, row.image, row.name)
+            self.launch(row.kind, row.image, row.name, cwd)   # cwd=the session's own workspace (None -> zoo's cwd)
             self.say(f"rolled {row.name} onto the latest {row.image}", now)
         except (Refusal, DockerError, TmuxError) as exc:
             self.say(f"recreate failed: {exc} (home volume kept; re-run primate-session {row.image})", now)
@@ -1985,7 +2007,9 @@ class View:
         H, W = self.scr.getmaxyx()
         # A volume name like claude-home must never be split at its hyphen.
         wrapped = textwrap.wrap(self.confirm[1], max(W - 8, 20), break_on_hyphens=False) or [""]
-        self._popup([("Confirm", curses.A_BOLD), ("", 0)] + [(line, 0) for line in wrapped])
+        self._popup([("Confirm", curses.A_BOLD), ("", 0)]
+                    + [(line, 0) for line in wrapped]
+                    + [("", 0), ("y = yes      n / Esc = no", curses.A_BOLD)])
 
     # -- drawing
 

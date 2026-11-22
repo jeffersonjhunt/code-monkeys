@@ -1872,6 +1872,13 @@ class UpdatesTest(unittest.TestCase):
         plain = zoo.layout([sess], {}, 120, "", {"claude": "current"})
         self.assertFalse(any(zoo.UPDATE_MARK.strip() in ln for ln in plain[1:]))
 
+    def test_workspace_mount_finds_the_bound_source(self):
+        doc = {"Mounts": [{"Type": "bind", "Source": "/host/aws", "Destination": "/home/codemonkey/.aws"},
+                          {"Type": "bind", "Source": "/host/proj", "Destination": "/home/codemonkey/workspace"}]}
+        self.assertEqual(zoo.workspace_mount(doc), "/host/proj")   # the workspace bind, not another one
+        self.assertIsNone(zoo.workspace_mount({"Mounts": [{"Source": "/x", "Destination": "/other"}]}))
+        self.assertIsNone(zoo.workspace_mount({}))                 # --no-workspace: nothing to preserve
+
 
 if __name__ == "__main__":
     unittest.main()
