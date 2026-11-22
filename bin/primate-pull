@@ -7,6 +7,10 @@
 #   primate-pull codemonkey minion # several; one pull covers them all
 #   primate-pull --login           # store the registry's pull credential (a secret on STDIN, never argv)
 #   primate-pull --registry        # print the configured registry (scripts use it)
+#   primate-pull --check img...    # per image, 'img: current|update|missing|unknown' — the registry's
+#                                  # :latest digest vs the local :latest (read-only; zoo's update flag)
+#   primate-pull --force img...    # pull + retag even when :latest is already local (refresh a stale
+#                                  # build; plain `primate-pull` skips an image it already has)
 #
 # This is THE place the pull lives. It used to be copied into `vault`,
 # `bin/sops`, `bin/age` and `bin/age-keygen` — and the two shims that needed it
@@ -48,15 +52,21 @@ done
 . "$(cd "$(dirname "$_self")" && pwd)/../primates/registry-lib.sh" || { echo "${ME}: registry-lib.sh not found" >&2; exit 1; }
 
 if [[ "$#" -lt 1 ]]; then
-  echo "Usage: ${ME} <image> [image...] | --login | --registry" >&2
+  echo "Usage: ${ME} <image>... | --check <image>... | --force <image>... | --login | --registry" >&2
   exit 2
 fi
 DCFG="$(cm_docker_config)"
+MODE=pull
 case "$1" in
   --registry) REG="$(cm_registry "$ME")" || exit 2; printf '%s\n' "$REG"; exit 0 ;;
   --login)    REG="$(cm_registry "$ME")" || exit 2; cm_write_auth "$REG" "${CODEMONKEYS_REGISTRY_USER:-robot\$primate-pull}"; exit $? ;;
+  --check)    MODE=check; shift ;;
+  --force)    MODE=force; shift ;;
   -*)         echo "${ME}: unknown option $1" >&2; exit 2 ;;
 esac
+if [[ "$MODE" != pull && "$#" -lt 1 ]]; then
+  echo "${ME}: --${MODE} needs at least one image" >&2; exit 2
+fi
 
 # ------------------------------------------------------------------ docker ---
 
@@ -81,6 +91,81 @@ _docker() {
     docker "$@"
   fi
 }
+
+# ----------------------------------------------------------- check / force ---
+
+# --check: is the registry's :latest newer than the local :latest? Read-only — never pulls.
+# The remote digest is a registry-v2 manifest lookup over curl (the daemon already trusts the
+# registry's CA, so curl does too; the robot credential comes from this config, never printed).
+# `buildx imagetools inspect` was the obvious tool but it is a CLI PLUGIN, and pointing
+# DOCKER_CONFIG at the bare credential dir hides the plugin — so we avoid it. Output is one
+# "img: current|update|missing|local|unknown" line per image, for zoo (and humans) to read.
+_remote_digest() {   # $1=image — prints the registry's :latest manifest digest, or "" on any failure
+  local img="$1" man="https://${REG}/v2/${NS}/${img}/manifests/latest"
+  local accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json'
+  local hdr realm service token
+  hdr="$(curl -sS ${CURL_CA[@]+"${CURL_CA[@]}"} -D - -o /dev/null -H "Accept: ${accept}" "$man" 2>/dev/null)" || return 0
+  realm="$(printf '%s' "$hdr"   | tr -d '\r' | sed -n 's/.*Bearer realm="\([^"]*\)".*/\1/p'  | head -1)"
+  service="$(printf '%s' "$hdr" | tr -d '\r' | sed -n 's/.*service="\([^"]*\)".*/\1/p'       | head -1)"
+  if [[ -n "$realm" ]]; then
+    token="$(curl -sS ${CURL_CA[@]+"${CURL_CA[@]}"} ${CRED:+-u "$CRED"} \
+               "${realm}?service=${service}&scope=repository:${NS}/${img}:pull" 2>/dev/null \
+             | jq -r '.token // .access_token // empty' 2>/dev/null)"
+  fi
+  curl -sSI ${CURL_CA[@]+"${CURL_CA[@]}"} ${token:+-H "Authorization: Bearer ${token}"} -H "Accept: ${accept}" "$man" 2>/dev/null \
+    | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p' | head -1
+}
+
+if [[ "$MODE" == check ]]; then
+  REG="$(cm_registry "$ME")" || exit 2
+  # curl trusts the cert where the system does (a Mac); on a host the CA sits under certs.d.
+  CA="/etc/docker/certs.d/${REG}/ca.crt"; CURL_CA=(); [[ -f "$CA" ]] && CURL_CA=(--cacert "$CA")
+  CRED=""
+  if [[ -s "$DCFG/config.json" ]] && command -v jq >/dev/null 2>&1; then
+    CRED="$(jq -r --arg r "$REG" '.auths[$r].auth // empty' "$DCFG/config.json" 2>/dev/null | base64 -d 2>/dev/null)"
+  fi
+  rc=0
+  for img in "$@"; do
+    if ! _docker image inspect "${img}:latest" >/dev/null 2>&1; then
+      echo "${img}: missing"; continue
+    fi
+    all_d="$(_docker image inspect "${img}:latest" --format '{{range .RepoDigests}}{{println .}}{{end}}' 2>/dev/null)"
+    match_d="$(printf '%s\n' "$all_d" | sed -n "s#^${REG}/${NS}/${img}@##p" | head -1)"
+    remote_d="$(_remote_digest "$img")"
+    if [[ -z "$remote_d" ]]; then
+      echo "${img}: unknown"; rc=1              # offline, no credential, or not in the registry
+    elif [[ -z "$all_d" ]]; then
+      echo "${img}: local"                      # built here; no registry digest to compare against
+    elif [[ -z "$match_d" ]]; then
+      echo "${img}: update"                     # local image is from a DIFFERENT registry (e.g. old ECR)
+    elif [[ "$match_d" == "$remote_d" ]]; then
+      echo "${img}: current"
+    else
+      echo "${img}: update"
+    fi
+  done
+  exit $rc
+fi
+
+# --force: pull + retag even if :latest is already local (the one thing plain pull won't do).
+if [[ "$MODE" == force ]]; then
+  REG="$(cm_registry "$ME")" || exit 2
+  if [[ ! -s "$DCFG/config.json" ]]; then
+    echo "${ME}: no pull credential in $DCFG/config.json — store it with: <secret> | ${ME} --login" >&2
+    exit 1
+  fi
+  rc=0
+  for img in "$@"; do
+    ref="${REG}/${NS}/${img}:latest"
+    if DOCKER_CONFIG="$DCFG" _docker pull -q "$ref" >/dev/null; then
+      _docker tag "$ref" "${img}:latest"
+      echo "${img}: pulled"
+    else
+      echo "${ME}: ${img} could not be pulled (${ref})." >&2; rc=1
+    fi
+  done
+  exit $rc
+fi
 
 # -------------------------------------------------------------------- main ---
 

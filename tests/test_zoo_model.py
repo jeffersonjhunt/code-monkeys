@@ -1795,5 +1795,83 @@ class ResolveIntervalTest(unittest.TestCase):
         self.assertEqual(zoo.resolve_interval(None, zoo.Config(interval=3.0)), 3.0)
 
 
+class _FakeProc:
+    def __init__(self, stdout="", stderr="", returncode=0):
+        self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
+
+
+class UpdatesTest(unittest.TestCase):
+    """The image-update check (parsing primate-pull --check), the u decision, and the row mark."""
+
+    def _row(self, kind, image):
+        return zoo.Row(id=cid("ee"), kind=kind, name="n", image=image, running=True, status="Up")
+
+    def test_check_updates_parses_status_lines(self):
+        calls = []
+        def runner(argv, **kw):
+            calls.append(argv)
+            return _FakeProc(stdout="claude: update\ncodemonkey: current\nkiro: missing\nrust: local\nx: weird\n")
+        out = zoo.check_updates(["claude", "codemonkey", "kiro", "rust", "x"], runner=runner, pp="pp")
+        self.assertEqual(out, {"claude": "update", "codemonkey": "current", "kiro": "missing",
+                               "rust": "local", "x": "unknown"})   # an unknown status word -> unknown
+        self.assertEqual(calls, [["pp", "--check", "claude", "codemonkey", "kiro", "rust", "x"]])
+
+    def test_check_updates_dedups_and_drops_placeholder_images(self):
+        seen = []
+        def runner(argv, **kw):
+            seen.append(argv)
+            return _FakeProc(stdout="claude: update\n")
+        out = zoo.check_updates(["claude", "claude", "?", ""], runner=runner, pp="pp")
+        self.assertEqual(out, {"claude": "update"})
+        self.assertEqual(seen, [["pp", "--check", "claude"]])     # '?' and '' never reach primate-pull
+
+    def test_check_updates_no_images_never_runs(self):
+        def boom(argv, **kw):
+            raise AssertionError("primate-pull must not run for no images")
+        self.assertEqual(zoo.check_updates([], runner=boom), {})
+        self.assertEqual(zoo.check_updates(["?", ""], runner=boom), {})
+
+    def test_check_updates_failure_is_all_unknown(self):
+        def oserr(argv, **kw):
+            raise OSError("no primate-pull")
+        self.assertEqual(zoo.check_updates(["a", "b"], runner=oserr, pp="pp"),
+                         {"a": "unknown", "b": "unknown"})
+        def tmo(argv, **kw):
+            raise subprocess.TimeoutExpired("pp", 1)
+        self.assertEqual(zoo.check_updates(["a"], runner=tmo, pp="pp"), {"a": "unknown"})
+
+    def test_check_updates_missing_line_defaults_unknown(self):
+        def runner(argv, **kw):
+            return _FakeProc(stdout="claude: update\n")       # 'opencode' absent from the output
+        out = zoo.check_updates(["claude", "opencode"], runner=runner, pp="pp")
+        self.assertEqual(out, {"claude": "update", "opencode": "unknown"})
+
+    def test_update_action_rolls_a_session_but_only_pulls_a_primate(self):
+        self.assertEqual(zoo.update_action(self._row(zoo.SESSION, "claude"), {"claude": "update"}),
+                         ("roll", "claude"))
+        self.assertEqual(zoo.update_action(self._row(zoo.PRIMATE, "claude"), {"claude": "update"}),
+                         ("pull", "claude"))
+
+    def test_update_action_does_nothing_without_an_update(self):
+        sess = self._row(zoo.SESSION, "claude")
+        for st in ("current", "local", "missing", "unknown"):
+            self.assertEqual(zoo.update_action(sess, {"claude": st})[0], "none")
+        self.assertEqual(zoo.update_action(sess, {})[0], "none")        # no entry -> none
+        self.assertEqual(zoo.update_action(None, {})[0], "none")        # nothing selected
+
+    def test_cells_marks_only_an_updatable_image(self):
+        sess = self._row(zoo.SESSION, "claude")
+        self.assertIn(zoo.UPDATE_MARK, zoo._cells(sess, None, "", {"claude": "update"})[2])
+        self.assertNotIn(zoo.UPDATE_MARK, zoo._cells(sess, None, "", {"claude": "current"})[2])
+        self.assertNotIn(zoo.UPDATE_MARK, zoo._cells(sess, None, "", {})[2])
+
+    def test_layout_renders_the_mark_in_the_row(self):
+        sess = self._row(zoo.SESSION, "claude")
+        marked = zoo.layout([sess], {}, 120, "", {"claude": "update"})
+        self.assertTrue(any(zoo.UPDATE_MARK.strip() in ln for ln in marked[1:]))
+        plain = zoo.layout([sess], {}, 120, "", {"claude": "current"})
+        self.assertFalse(any(zoo.UPDATE_MARK.strip() in ln for ln in plain[1:]))
+
+
 if __name__ == "__main__":
     unittest.main()

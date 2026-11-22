@@ -1546,5 +1546,49 @@ class TwoTerminalsTest(unittest.TestCase):
         self.assertEqual(active2, "zoo")
 
 
+class UpdateTtyTest(TtyBase):
+    """End to end: the startup registry check flags an update, C re-checks, and u rolls a session
+    (force-pull + stop + recreate) — through a stub primate-pull on the ZOO_PRIMATE_PULL seam."""
+
+    extra_env = {"ZOO_PRIMATE_PULL": "{home}/bin/pp"}
+
+    def prepare_home(self, home):
+        pp = home / "bin" / "pp"
+        pp.write_text(
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  --check) shift; for i in \"$@\"; do echo \"$i: update\"; done ;;\n"
+            "  --force) shift; for i in \"$@\"; do echo \"$i: pulled\"; done ;;\n"
+            "esac\nexit 0\n")
+        pp.chmod(0o755)
+
+    def test_startup_flags_updates_C_rechecks_and_u_rolls_a_session(self):
+        self.start_zoo()
+        self.sh.wait_screen("evoc")
+        self.sh.wait_screen("available")          # startup check: "N update(s) available — u to update"
+        self.sh.send("C")                         # re-check on demand
+        self.sh.wait_screen("available")
+        self.sh.send("j")                         # rows sort by name (build, evoc, scratch): land on evoc
+        self.sh.send("u")                         # evoc is a claude session with an update
+        self.sh.wait_screen("pull the newest claude")
+        self.sh.send("y")                         # roll it: force-pull, stop, recreate
+        self.wait_for_delete(cid("aa"))           # evoc removed
+        self.wait_tmux("new-window")              # recreated in a new tmux window
+        self.sh.wait_screen("rolled")
+        self.sh.send("q")
+
+    def test_u_on_a_current_image_does_nothing(self):
+        # a stub that reports everything current: u must refuse, never stop a container
+        (self.home / "bin" / "pp").write_text(
+            "#!/bin/sh\n[ \"$1\" = --check ] && { shift; for i in \"$@\"; do echo \"$i: current\"; done; }\nexit 0\n")
+        self.start_zoo()
+        self.sh.wait_screen("evoc")
+        self.sh.wait_screen("all images current")
+        self.sh.send("u")
+        self.sh.wait_screen("already current")
+        self.assertEqual(self.state.deletes(), [])
+        self.sh.send("q")
+
+
 if __name__ == "__main__":
     unittest.main()
