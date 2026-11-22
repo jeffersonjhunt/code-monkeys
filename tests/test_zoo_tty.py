@@ -212,7 +212,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._reply(404, {"message": "No such container"})
             return self._reply(200, {"Id": c["Id"], "Name": c["Names"][0],
                                      "Config": {"Image": c["Image"], "Labels": c["Labels"]},
-                                     "State": {"Status": c["State"], "Running": c["State"] == "running"}})
+                                     "State": {"Status": c["State"], "Running": c["State"] == "running"},
+                                     "Mounts": c.get("Mounts", [])})
         if self.STATS_RE.match(self.path):
             if not st.stats_ok:
                 return self._reply(500, {"message": "stats broken (fake)"})
@@ -1552,6 +1553,15 @@ class UpdateTtyTest(TtyBase):
 
     extra_env = {"ZOO_PRIMATE_PULL": "{home}/bin/pp"}
 
+    @staticmethod
+    def fixture():
+        rows = fixture_small()
+        for c in rows:
+            if c["Names"] == ["/evoc"]:           # give evoc a workspace mount to preserve across a roll
+                c["Mounts"] = [{"Type": "bind", "Source": "/host/evoc-ws",
+                                "Destination": "/home/codemonkey/workspace"}]
+        return rows
+
     def prepare_home(self, home):
         pp = home / "bin" / "pp"
         pp.write_text(
@@ -1571,10 +1581,24 @@ class UpdateTtyTest(TtyBase):
         self.sh.send("j")                         # rows sort by name (build, evoc, scratch): land on evoc
         self.sh.send("u")                         # evoc is a claude session with an update
         self.sh.wait_screen("pull the newest claude")
-        self.sh.send("y")                         # roll it: force-pull, stop, recreate
+        self.sh.wait_screen("y = yes")            # the dialog states its keys
+        self.sh.send("z")                         # a stray key must NOT cancel the confirm...
+        self.sh.send("y")                         # ...so y still confirms and rolls it
         self.wait_for_delete(cid("aa"))           # evoc removed
-        self.wait_tmux("new-window")              # recreated in a new tmux window
+        self.wait_tmux("/host/evoc-ws")           # recreated with evoc's OWN workspace, not zoo's launch dir
         self.sh.wait_screen("rolled")
+        self.sh.send("q")
+
+    def test_a_stray_key_keeps_the_confirm_open(self):
+        self.start_zoo()
+        self.sh.wait_screen("available")
+        self.sh.send("j")
+        self.sh.send("u")
+        self.sh.wait_screen("y = yes")
+        self.sh.send("z")                         # ignored
+        self.sh.send("n")                         # explicit no -> cancels
+        self.sh.wait_screen("cancelled session evoc")
+        self.assertEqual(self.state.deletes(), [])
         self.sh.send("q")
 
     def test_u_on_a_current_image_does_nothing(self):
