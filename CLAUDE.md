@@ -135,9 +135,9 @@ Docker-dependent verification for want of this check.
 - Dockerfiles use `<image-name>.dockerfile` naming; `codemonkey.dockerfile` lives at root, all others in `primates/`
 - Container user is `codemonkey` (UID/GID 1000) with sudo, shell is zsh with Oh-My-Zsh
 - APT cleanup pattern in Dockerfiles: `apt-get autoclean -y && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*`
-- Standard images are **multi-arch (amd64 + arm64), published to ECR** (`codemonkeys/*`; see Registry above) — `spark-bench` is amd64-only; the `cuda-*` images build from `cuda-base` with cross-GPU arch defaults (sm_89/sm_120/sm_121), including `cuda-vllm` (override its `TORCH_CUDA_ARCH_LIST` for a slimmer single-target build)
+- Standard images are **multi-arch (amd64 + arm64), published to the fleet's self-hosted Harbor** (`codemonkeys/*`; see Registry above — AWS ECR was retired, g.deceiver forge F4) — `spark-bench` is amd64-only; the `cuda-*` images build from `cuda-base` with cross-GPU arch defaults (sm_89/sm_120/sm_121), including `cuda-vllm` (override its `TORCH_CUDA_ARCH_LIST` for a slimmer single-target build)
 - Shell config is layered: `zshrc.template` sources `~/.zbase` only; `zbase` in turn sources `~/.zfuncs` and `~/.zaliases`
-- Git remote is GitHub; main branch is `master`
+- Git remote `origin` is the self-hosted **Gitea** (`ssh://git@git.tworivers:2222/jeffersonjhunt/…`), the source of truth — push there, never to GitHub (now a stale mirror the PO re-populates from Gitea); main branch is `master`
 - Vault-managed plaintext (`ssh/`, `aws/`, `env`, `face`, `gitconfig`) is gitignored — this repo is PUBLIC and never holds secrets, plaintext or encrypted; the encrypted copies live only in `hemlighet`
 - `UNSAFE_SSL=true` build arg disables SSL verification for curl, wget, git, conda, npm, and apt HTTPS during build; skips freshclam; sets `TAINTED_BUILD=true` env var in the image (login warning displayed to user). All config changes are reverted at the end of each install RUN so verification is restored at runtime.
 - `FRESH=false` build arg skips `freshclam` (ClamAV signature DB update) on `codemonkey.dockerfile` to speed up builds. Independent of `UNSAFE_SSL` — either knob will skip freshclam.
