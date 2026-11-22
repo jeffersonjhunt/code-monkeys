@@ -102,6 +102,50 @@ def test_a_pull_uses_the_file_credential_and_tags_it(env):
     assert f"tag {REG}/codemonkeys/minion:latest minion:latest" in calls
 
 
+def test_force_repulls_even_when_the_image_is_already_local(env):
+    """The gap plain pull cannot close: refresh a stale :latest that is already present."""
+    t, home, e = env
+    conf(home)
+    run([str(PP), "--login"], e, stdin="robotSECRET\n")
+    have(t, "minion:latest")                       # already local — plain `primate-pull minion` would skip it
+    rc, out = run([str(PP), "--force", "minion"], e)
+    assert rc == 0, out
+    calls = (t / "calls").read_text()
+    assert f"pull -q {REG}/codemonkeys/minion:latest" in calls   # forced the pull despite being present
+    assert f"tag {REG}/codemonkeys/minion:latest minion:latest" in calls
+    assert "minion: pulled" in out
+
+
+def test_force_without_a_credential_says_how_to_store_one(env):
+    t, home, e = env
+    conf(home)
+    rc, out = run([str(PP), "--force", "minion"], e)
+    assert rc == 1 and "--login" in out
+
+
+def test_check_and_force_need_at_least_one_image(env):
+    t, home, e = env
+    conf(home)
+    assert run([str(PP), "--check"], e)[0] == 2
+    assert run([str(PP), "--force"], e)[0] == 2
+
+
+def test_check_reports_a_missing_image_without_touching_the_registry(env):
+    t, home, e = env
+    conf(home)
+    rc, out = run([str(PP), "--check", "ghost"], e)   # ghost:latest is not local
+    assert "ghost: missing" in out
+
+
+def test_check_degrades_to_unknown_when_the_registry_is_unreachable(env):
+    """registry.example does not resolve (reserved TLD), so the remote digest fails: unknown, not a crash."""
+    t, home, e = env
+    conf(home)
+    have(t, "minion:latest")
+    rc, out = run([str(PP), "--check", "minion"], e)
+    assert "minion: unknown" in out and rc == 1
+
+
 def test_a_symlinked_shim_finds_its_lib(env):
     t, home, e = env
     link = home / ".local/bin"; link.mkdir(parents=True)

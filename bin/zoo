@@ -38,7 +38,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.5.3"
+__version__ = "0.6.0"
 
 # Where the daemon's socket usually is. macOS Docker Desktop keeps the real one under ~/.docker
 # and normally symlinks the /var/run path to it; native Linux has only the /var/run one.
@@ -612,6 +612,65 @@ def why_not(key: str, row: Optional[Row], self_id: str, cli: Optional[str]) -> s
     return "not available here"
 
 
+# --------------------------------------------------------------------------- image updates
+
+# zoo asks `primate-pull --check` whether a running primate's image is behind the registry — the
+# registry logic (digests, credential, CA) lives there, not here. States:
+UPDATE_STATES = frozenset(("current", "update", "missing", "local", "unknown"))
+UPDATE_MARK = " ↑"   # appended to an image whose registry build is newer. The row's state
+                          # colour is incidental, so the glyph is the signal — never colour alone.
+UPDATE_CHECK_TIMEOUT = 25.0   # all images go in one primate-pull call; bound the whole thing
+UPDATE_PULL_TIMEOUT = 900.0   # a force-pull can move a lot of layers; be generous
+
+
+def primate_pull_path(environ: Dict[str, str]) -> str:
+    """Where `primate-pull` is, or "" when it is not on PATH — then the update feature is off
+    (inside a primate it is on PATH via upgrade-home.sh; on a host via setup's bin/ symlink)."""
+    return environ.get("ZOO_PRIMATE_PULL") or shutil.which("primate-pull", path=environ.get("PATH")) or ""
+
+
+def check_updates(images, runner=subprocess.run, pp: str = "primate-pull",
+                  timeout: float = UPDATE_CHECK_TIMEOUT) -> Dict[str, str]:
+    """`primate-pull --check <images>` -> {image: state}. One subprocess for all images; never
+    raises (a failure is every image 'unknown', not a crash)."""
+    images = [i for i in dict.fromkeys(images) if i and i != "?"]
+    if not images:
+        return {}
+    try:
+        res = runner([pp, "--check", *images], capture_output=True, text=True, timeout=timeout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {i: "unknown" for i in images}
+    status: Dict[str, str] = {}
+    for line in (res.stdout or "").splitlines():
+        img, sep, st = line.partition(":")
+        img, st = img.strip(), st.strip()
+        if sep and img in images:
+            status[img] = st if st in UPDATE_STATES else "unknown"
+    for i in images:
+        status.setdefault(i, "unknown")
+    return status
+
+
+def update_action(row: Optional[Row], updates: Dict[str, str]) -> Tuple[str, str]:
+    """What `u` should do for a row: ('roll', image) stop+pull+recreate a session; ('pull', image)
+    just refresh the image for a foreground primate; ('none', reason) when there is nothing to do."""
+    if row is None:
+        return ("none", "nothing is selected")
+    st = updates.get(row.image, "unknown")
+    if st != "update":
+        why = {"current": "already current", "local": "built locally (no registry build to pull)",
+               "missing": "not in the registry", "unknown": "no update check yet — press C"}
+        return ("none", f"{row.image}: {why.get(st, st)}")
+    return (("roll" if row.kind == SESSION else "pull"), row.image)
+
+
+def confirm_update_text(row: Row, act: str) -> str:
+    if act == "roll":
+        return (f"Update {row.name}? Stop it, pull the newest {row.image}, and start a fresh "
+                f"session on it (the {row.image}-home volume is kept).")
+    return f"Pull the newest {row.image}? Relaunch your {row.image} primate to use it."
+
+
 # --------------------------------------------------------------------------- tmux
 
 
@@ -995,9 +1054,11 @@ _MIN_COL = 4
 HERE = " (here)"   # appended to the name of the container zoo itself runs in
 
 
-def _cells(row: Row, fig: Optional[Figures], self_id: str = "") -> Tuple[str, ...]:
+def _cells(row: Row, fig: Optional[Figures], self_id: str = "",
+           updates: Optional[Dict[str, str]] = None) -> Tuple[str, ...]:
     name = row.name + HERE if self_id and row.id == self_id else row.name
-    return (row.kind, name, row.image, row.status, fmt_cpu(fig), fmt_mem(fig), fmt_pids(fig))
+    image = row.image + UPDATE_MARK if (updates or {}).get(row.image) == "update" else row.image
+    return (row.kind, name, image, row.status, fmt_cpu(fig), fmt_mem(fig), fmt_pids(fig))
 
 
 def _fit(text: str, width: int) -> str:
@@ -1006,9 +1067,10 @@ def _fit(text: str, width: int) -> str:
     return text[: max(width - 1, 0)] + "~"
 
 
-def layout(rows: List[Row], figures: Dict[str, Figures], width: int, self_id: str = "") -> List[str]:
+def layout(rows: List[Row], figures: Dict[str, Figures], width: int, self_id: str = "",
+           updates: Optional[Dict[str, str]] = None) -> List[str]:
     """Header plus one line per row, every line at most `width` wide (spec req 6)."""
-    table = [COLUMNS] + [_cells(r, figures.get(r.id), self_id) for r in rows]
+    table = [COLUMNS] + [_cells(r, figures.get(r.id), self_id, updates) for r in rows]
     widths = [max(len(line[i]) for line in table) for i in range(len(COLUMNS))]
     gap = 2
     over = sum(widths) + gap * (len(COLUMNS) - 1) - width
@@ -1221,6 +1283,7 @@ HELP_LINES = (
     "  a                 attach to the session's tmux in a new window (resumes a stopped one)",
     "  e                 open a new shell in the running container, in a new window",
     "  x                 remove the selected container (asks first)",
+    "  u / C             update the selected primate (pull newest + recreate)  /  re-check builds (↑)",
     "  + / -             refresh slower / faster",
     "  r                 refresh now",
     "  ,                 settings (colours, refresh) — saved to ~/.zoo",
@@ -1233,7 +1296,7 @@ HELP_LINES = (
     "  any key closes this help",
 )
 
-FOOTER = "j/k select  +/- refresh  r now  ? help  q quit"
+FOOTER = "j/k select  u update  C check  r now  ? help  q quit"
 NOTICE_SECONDS = 4.0
 
 
@@ -1371,7 +1434,8 @@ class View:
                  roster: Optional[List[str]] = None, zfuncs: str = "", cwd: str = "",
                  tmux: Optional["Tmux"] = None, cfg: Optional[Config] = None,
                  environ: Optional[Dict[str, str]] = None,
-                 warnings: Optional[List[str]] = None):
+                 warnings: Optional[List[str]] = None,
+                 pp: str = "", runner=subprocess.run):
         self.scr = scr
         self.mon = mon
         self.interval = interval
@@ -1392,7 +1456,7 @@ class View:
         self.selected_id = ""   # the container under the highlight; the index follows it
         self.offset = 0
         self.help = False
-        self.confirm: Optional[Tuple[Row, str]] = None   # (row, prompt) while a kill awaits y/n
+        self.confirm: Optional[Tuple[Row, str, str]] = None   # (row, prompt, kind: kill|update) awaiting y/n
         self.settings: Optional[dict] = None   # {"cfg", "cursor"} while the settings screen is open
         # A bad ~/.zoo surfaces as the opening notice rather than a startup error: zoo still runs
         # on defaults. notice_at at the clock's start keeps it up for its window from first draw.
@@ -1405,6 +1469,10 @@ class View:
         self.select_attr = style_attr(self.cfg.selected)
         self.host: Optional[Tuple[int, int]] = None   # (cpu count, total mem); fetched once at start
         self.caps: Dict[str, str] = {}                # host arch/os/gpu; set once at start
+        self.pp = pp                          # primate-pull path; "" turns the update feature off
+        self.runner = runner
+        self.updates: Dict[str, str] = {}     # image -> update state (from check_updates)
+        self._startup_check = bool(pp)        # one registry check after the first frame is on screen
 
     def selected(self) -> Optional[Row]:
         rows = self.mon.rows
@@ -1452,6 +1520,12 @@ class View:
                 self.draw(now)
                 last_draw = now
                 self.dirty = False
+            if self._startup_check:
+                # Once, after the first frame is visible: ask the registry what is behind. It blocks
+                # briefly; doing it here (not in __init__) keeps the list on screen while it runs.
+                self._startup_check = False
+                self.refresh_updates(self.clock())
+                continue
             key = self.scr.getch()
             if key == -1:
                 continue
@@ -1484,9 +1558,13 @@ class View:
         if self.workdir is not None:
             return self.handle_workdir(key, now)
         if self.confirm is not None:
-            row, _ = self.confirm
+            row, _, kind = self.confirm
             self.confirm = None
-            if key == ord("y"):
+            if key != ord("y"):
+                self.say(("cancelled" if kind == "update" else "kept") + f" {row.kind} {row.name}", now)
+            elif kind == "update":
+                self.do_update(row, now)
+            else:
                 try:
                     self.say(kill(self.mon._docker, row, self.self_id), now)
                 except Refusal as exc:
@@ -1494,8 +1572,6 @@ class View:
                 except DockerError as exc:
                     self.say(f"failed: {exc}", now)
                 self.tick(now)
-            else:
-                self.say(f"kept {row.kind} {row.name}", now)
             return None
         n = len(self.mon.rows)
         if key == ord("q"):
@@ -1515,7 +1591,7 @@ class View:
             if k not in offered:
                 self.say(why_not(k, row, self.self_id, self.cli), now)
             elif k == "x":
-                self.confirm = (row, confirm_kill_text(row))
+                self.confirm = (row, confirm_kill_text(row), "kill")
             else:
                 try:
                     plan = attach if k == "a" else shell
@@ -1527,6 +1603,17 @@ class View:
                     self.say(f"failed: {exc}", now)
                     return None
                 self.open_window(win)
+            return None
+        if key == ord("u"):
+            row = self.selected()
+            act, detail = update_action(row, self.updates)
+            if act == "none":
+                self.say(detail, now)
+            else:
+                self.confirm = (row, confirm_update_text(row, act), "update")
+            return None
+        if key == ord("C"):
+            self.refresh_updates(now)
             return None
         moved = True
         if key in (curses.KEY_UP, ord("k")):
@@ -1719,6 +1806,62 @@ class View:
         self._popup(lines)
 
     # -- launching
+
+    def refresh_updates(self, now: float) -> None:
+        """Ask primate-pull which running primates' images are behind the registry. One blocking
+        subprocess (the first frame is already on screen); bounded by check_updates' timeout."""
+        if not self.pp:
+            self.say("updates: primate-pull is not on PATH", now)
+            return
+        images = sorted({r.image for r in self.mon.rows if r.image and r.image != "?"})
+        if not images:
+            self.updates = {}
+            self.say("no primates to check", now)
+            return
+        self.say(f"checking {len(images)} image(s) for updates…", now)
+        self.draw(self.clock())   # paint the notice before the blocking check
+        self.updates = check_updates(images, runner=self.runner, pp=self.pp)
+        k = sum(1 for v in self.updates.values() if v == "update")
+        self.say(f"{k} update(s) available — u to update" if k else "all images current", now)
+        self.dirty = True
+
+    def do_update(self, row: Row, now: float) -> None:
+        """Roll a primate onto the newest image: force-pull, then (for a session) stop + recreate.
+        Pull first so a failed pull never leaves a session removed with nothing to replace it."""
+        act, _ = update_action(row, self.updates)
+        if act == "none":
+            return
+        self.say(f"pulling {row.image}…", now)
+        self.draw(self.clock())
+        try:
+            res = self.runner([self.pp, "--force", row.image], capture_output=True, text=True,
+                              timeout=UPDATE_PULL_TIMEOUT)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.say(f"pull failed: {exc}", now)
+            return
+        if res.returncode != 0:
+            self.say("pull failed: " + ((res.stderr or res.stdout or "").strip() or "see terminal")[:80], now)
+            return
+        self.updates[row.image] = "current"
+        if act == "pull":   # a foreground primate: leave the running shell alone, just refresh the image
+            self.say(f"pulled {row.image}; relaunch your primate to use it", now)
+            self.dirty = True
+            return
+        # a session: stop the old container (the home volume persists), then recreate on the new image
+        try:
+            self.say(kill(self.mon._docker, row, self.self_id), now)
+        except Refusal as exc:
+            self.say(f"refused: {exc}", now)
+            return
+        except DockerError as exc:
+            self.say(f"stop failed: {exc}", now)
+            return
+        try:
+            self.launch(row.kind, row.image, row.name)
+            self.say(f"rolled {row.name} onto the latest {row.image}", now)
+        except (Refusal, DockerError, TmuxError) as exc:
+            self.say(f"recreate failed: {exc} (home volume kept; re-run primate-session {row.image})", now)
+        self.tick(now)
 
     def launch(self, kind: str, image: str, name: str, cwd: Optional[str] = None) -> None:
         self.open_window(launch_plan(kind, self.zfuncs, image, name, cwd if cwd is not None else self.cwd))
@@ -1926,7 +2069,7 @@ class View:
             curses.doupdate()
             return
         figures = aged(self.mon.figures, now, 2 * self.interval)
-        lines = layout(rows, figures, w - 1, self.self_id)
+        lines = layout(rows, figures, w - 1, self.self_id, self.updates)
         self._put(0, self.title(now, n, w - 1), curses.A_BOLD)
         if self.mon.error:
             self._put(0, f"daemon unreachable: {self.mon.error}", curses.A_BOLD | curses.A_REVERSE)
@@ -2010,7 +2153,8 @@ def interactive(mon: Monitor, interval: float, environ, stdin, stdout, stderr,
         return curses.wrapper(lambda scr: _run_view(
             View(scr, mon, interval, self_id=self_id, cli=cli, term=term,
                  roster=roster, zfuncs=zfuncs, cwd=os.getcwd(), tmux=tmux,
-                 cfg=cfg, environ=environ, warnings=warnings), host, caps))
+                 cfg=cfg, environ=environ, warnings=warnings,
+                 pp=primate_pull_path(environ)), host, caps))
     except KeyboardInterrupt:
         return 130
     except curses.error as exc:
