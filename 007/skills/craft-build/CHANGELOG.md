@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.2.0
+
+- Add **craft-fonts provisioning** so local builds match the official (CI) releases. Every Craft app
+  embeds a sibling `storytold/craft-fonts` checkout, pinning a revision, but most apps set
+  `CRAFT_FONTS_DIR` only in CI — so a plain local build silently shipped **without** the CJK / Hebrew /
+  Arabic / Thai UI faces (non-Latin text rendered as empty boxes). Before each app's build,
+  `craft-all.sh` now resolves that app's pinned craft-fonts revision (its `packaging/fonts.sh`, else the
+  CI workflow's `craft-fonts-ref` / `fonts-ref` / `CRAFT_FONTS_REF`), puts the shared `ROOT/craft-fonts`
+  checkout there (clones if absent; otherwise moves it only when safe — never over a dirty tree or
+  local-only commits), and exports `CRAFT_FONTS_DIR` (plus `CRAFT_FONTS_REQUIRED` where CI marks
+  `require-craft-fonts`). Apps may pin different revisions; builds are serial, so each gets its own.
+- Why it mattered: one app (lightcraft) self-provisions craft-fonts in its own `packaging/fonts.sh`, so
+  it was the only one built *with* fonts — and the only one that could **hard-fail** when a pre-existing
+  craft-fonts checkout went stale behind its pin (fonts.sh never updates an existing checkout). The
+  other five were quietly building font-less. Provisioning fixes both: the stale-checkout failure and
+  the fidelity gap.
+- Report gains a per-app `fonts:` line; `--list` shows each app's resolved craft-fonts ref and whether
+  the shared checkout already matches (and `[required]` where enforced).
+
 ## 1.1.1
 
 - Fix: the run/dry-run commands now **forward `--deploy-dest "$CRAFT_DEPLOY_DEST"`** to the host.

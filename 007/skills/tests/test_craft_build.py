@@ -151,3 +151,87 @@ def test_no_deploy_overrides_a_configured_dest(tree):
             env={"CRAFT_DEPLOY_DEST": "me@fs.example:/pub"})
     assert r.returncode == 0, r.stderr
     assert "deploy:   <off>" in r.stdout
+
+
+# --- craft-fonts ref resolution (via the --list dry run) -------------------------------
+
+SHA = "b076417b5880bd4154bd22f00695b1d28c6bea83"
+SHA2 = "cc9269cd8d8258785dac603fba3122e5d2556795"
+
+
+def add_fonts_pin_shsh(root: Path, app: str, sha: str) -> None:
+    """Give an app a packaging/fonts.sh pin (the authoritative source, like lightcraft)."""
+    (root / app / "packaging" / "fonts.sh").write_text(
+        f"prepare_fonts() {{\n  local revision={sha}\n}}\n"
+    )
+
+
+def add_fonts_ci_ref(root: Path, app: str, sha: str, required: bool = False) -> None:
+    """Pin craft-fonts only in the app's CI workflow (like designcraft/photocraft)."""
+    wf = root / app / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    body = f"jobs:\n  build:\n    with:\n      craft-fonts-ref: {sha}\n"
+    if required:
+        body += "      require-craft-fonts: true\n"
+    (wf / "release.yml").write_text(body)
+
+
+def test_list_resolves_fonts_pin_from_packaging_fonts_sh(tree):
+    add_fonts_pin_shsh(tree, "appone", SHA)
+    r = run("--root", str(tree), "--list")
+    assert r.returncode == 0, r.stderr
+    build = r.stdout.split("would build")[1]
+    assert f"appone  (craft-fonts {SHA[:12]}" in build
+
+
+def test_list_resolves_fonts_ref_from_ci_workflow(tree):
+    add_fonts_ci_ref(tree, "apptwo", SHA2)
+    r = run("--root", str(tree), "--list")
+    assert r.returncode == 0, r.stderr
+    build = r.stdout.split("would build")[1]
+    assert f"apptwo  (craft-fonts {SHA2[:12]}" in build
+
+
+def test_list_marks_required_fonts(tree):
+    add_fonts_ci_ref(tree, "apptwo", SHA, required=True)
+    r = run("--root", str(tree), "--list")
+    assert r.returncode == 0, r.stderr
+    build = r.stdout.split("would build")[1]
+    assert "[required]" in build
+
+
+def test_list_fonts_sh_pin_wins_over_ci_ref(tree):
+    """packaging/fonts.sh is authoritative when both are present."""
+    add_fonts_pin_shsh(tree, "appone", SHA)
+    add_fonts_ci_ref(tree, "appone", SHA2)
+    r = run("--root", str(tree), "--list")
+    assert r.returncode == 0, r.stderr
+    build = r.stdout.split("would build")[1]
+    assert SHA[:12] in build
+    assert SHA2[:12] not in build
+
+
+def test_list_app_without_fonts_says_so(tree):
+    r = run("--root", str(tree), "--list")
+    assert r.returncode == 0, r.stderr
+    build = r.stdout.split("would build")[1]
+    assert "appone  (no craft-fonts)" in build
+
+
+def test_list_unpinned_craft_fonts_consumer_uses_default_tip(tree):
+    """An app whose CI checks out craft-fonts + exports CRAFT_FONTS_DIR but pins no sha
+    (like solidcraft's empty env.CRAFT_FONTS_REF) resolves to the default-branch tip."""
+    wf = tree / "apptwo" / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "ci.yml").write_text(
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          repository: storytold/craft-fonts\n"
+        "          ref: ${{ env.CRAFT_FONTS_REF }}\n"
+        "      - run: export CRAFT_FONTS_DIR=\"$PWD/craft-fonts\"\n"
+    )
+    r = run("--root", str(tree), "--list")
+    assert r.returncode == 0, r.stderr
+    build = r.stdout.split("would build")[1]
+    assert "apptwo  (craft-fonts: default-branch tip)" in build
