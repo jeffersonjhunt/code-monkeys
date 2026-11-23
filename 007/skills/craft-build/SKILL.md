@@ -4,7 +4,7 @@ description: Refresh the Craft macOS app builds — pull, cargo-build, package a
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.1.1"
+  version: "1.2.0"
 ---
 
 # craft-build
@@ -37,6 +37,16 @@ The real values live in `~/.config/craft-build.conf` (or env), private to each m
 - A private **manifest** (`name = git-remote` lines) records every repo so a fresh Mac can re-clone the
   whole set, and so "add an app" is one line. The manifest may span orgs (the apps are not all the same
   author); that is fine — the build does not care who owns a repo.
+- **craft-fonts are provisioned to match the official releases.** Every Craft app embeds a sibling
+  `storytold/craft-fonts` checkout in its *CI* build, pinning a revision — but most apps' local
+  packaging never sets `CRAFT_FONTS_DIR` (only CI does), so a plain local build silently ships without
+  the CJK / Hebrew / Arabic / Thai UI faces. Before each app's build, `craft-all.sh` resolves that app's
+  pinned craft-fonts revision (its `packaging/fonts.sh`, else the CI workflow's `craft-fonts-ref`), puts
+  the shared `ROOT/craft-fonts` checkout there (clones if absent; otherwise moves it only when safe —
+  never over a dirty tree or local-only commits), and exports `CRAFT_FONTS_DIR` (plus
+  `CRAFT_FONTS_REQUIRED` where CI marks it `require-craft-fonts`). Apps may pin **different** revisions;
+  builds are serial, so each gets its own just before it runs. The report's per-app `fonts:` line records
+  what happened. `--list` shows each app's resolved ref and whether the shared checkout already matches.
 
 ## Configuration
 
