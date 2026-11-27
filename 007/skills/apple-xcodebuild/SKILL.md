@@ -4,7 +4,7 @@ description: Scaffold, build, test, run and screenshot iOS, iPadOS and macOS app
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.3.1"
+  version: "1.3.2"
 ---
 
 # apple-xcodebuild
@@ -81,9 +81,9 @@ network, say), run the scripts **on the Mac** — they notice they are on macOS,
 locally and take paths as they are. Only the path differs:
 
 ```bash
-MAC=jhunt@mighty-mouse.tworivers
-X=/Users/jhunt/Source/Edda/code-monkeys/007/skills/apple-xcodebuild/scripts   # the Mac's code-monkeys clone
-P=/Users/jhunt/Source/Edda/solitaire                                          # the project on the Mac
+MAC=macdev@macdev.tworivers
+X=/Users/macdev/Source/Edda/code-monkeys/007/skills/apple-xcodebuild/scripts   # the Mac's code-monkeys clone
+P=/Users/macdev/Source/Edda/solitaire                                          # the project on the Mac
 ssh $MAC "python3 $X/xc-doctor.py --project-dir $P"
 ssh $MAC "python3 $X/xc-build.py  --project-dir $P --adhoc"
 ssh $MAC "python3 $X/xc-test.py   --project-dir $P --adhoc"

@@ -1,5 +1,12 @@
 # Changelog — apple-xcodebuild
 
+## [1.3.2] - 2026-11-27
+
+- Docs: the "Projects that live on the Mac" example now targets the fleet's dedicated Mac build
+  host **macdev** (`macdev@macdev.tworivers`, `/Users/macdev/…`) instead of mighty-mouse, which was
+  retired as the Mac build host when Mac development moved to macdev. No script change — the host is
+  still env-driven (`XC_HOST`/`XC_HOST_USER`), this only updates the canonical example.
+
 ## [1.3.1] - 2026-10-01
 
 - No button-pressing on the build Mac from a signer change: macOS 27 asks "“App” differs from
