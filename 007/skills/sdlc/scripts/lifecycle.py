@@ -60,30 +60,67 @@ def cmd_init(args: argparse.Namespace) -> int:
         print("lifecycle: --why must not be empty", file=sys.stderr)
         return 1
 
-    klass = args.klass or cfg.default_class(args.tier)
+    base = list(tiers[args.tier])
+    klass = args.klass or cfg.default_class(base)
     if klass not in cfg.CLASSES:
         print(
             f"lifecycle: unknown class {klass!r}; known: {', '.join(cfg.CLASSES)}",
             file=sys.stderr,
         )
         return 1
-    # The cheap misclassification is the one to refuse: calling behaviour "content" skips its
-    # testing and review. The other direction only costs time, and the owner can see it.
-    if args.tier == "trivial" and klass != "content":
+    # A tier with no verify phase cannot carry work that needs verifying.
+    if "verify" not in base and klass != "content":
         print(
-            f"lifecycle: tier 'trivial' has no verify or review, so it cannot carry class "
+            f"lifecycle: tier {args.tier!r} has no verify phase here, so it cannot carry class "
             f"{klass!r}. Use --tier undeployed or standard.",
             file=sys.stderr,
         )
         return 1
+    # The cheap misclassification is calling behaviour "content" (or "release"): it switches off
+    # the guard gate and the review round. It cannot be refused — a demo fix that ships really is
+    # standard-tier content — so it must be JUSTIFIED, the same way the tier is, and the reason is
+    # shown wherever the class is.
+    class_why = (args.class_why or "").strip()
+    lighter = "verify" in base and klass not in cfg.NEGATIVE_CLASSES
+    if lighter and not class_why:
+        print(
+            f"lifecycle: class {klass!r} on tier {args.tier!r} skips the guard gate that this "
+            f"tier's work normally gets.\n"
+            f"  Say why it is {klass} and not behaviour: --class-why \"...\"",
+            file=sys.stderr,
+        )
+        return 1
 
-    required = list(tiers[args.tier])
+    required = list(base)
+    problems = list(conf["override_problems"])
     # Release train: an ordinary change does not deploy on its own — it merges after verify and
     # review, and a later `release`-class lifecycle carries the batch through deploy and observe.
     # The rule that nothing merges un-observed still holds; it is the release that observes.
     release_model = conf["release_model"]
     if release_model == "train" and klass != "release":
-        required = [p for p in required if p not in ("deploy", "observe")]
+        for phase in ("deploy", "observe"):
+            if phase not in required:
+                continue
+            # An explicit `phases.<phase>: required` is the more specific statement, so it wins —
+            # and the disagreement is reported rather than settled silently.
+            if conf["overrides"].get(f"phases.{phase}") == "required":
+                problems.append(
+                    f"release.model=train would drop {phase!r}, but phases.{phase}: required "
+                    f"keeps it — remove one of the two"
+                )
+                continue
+            required.remove(phase)
+    # A release is the lifecycle that observes on behalf of everything it carries. One that cannot
+    # deploy or observe is not a release, whatever the tier or the overrides say.
+    if klass == "release":
+        missing = [p for p in ("deploy", "observe") if p not in required]
+        if missing:
+            print(
+                f"lifecycle: class 'release' needs deploy and observe, but tier {args.tier!r} "
+                f"does not require: {', '.join(missing)}. Use --tier standard or campaign.",
+                file=sys.stderr,
+            )
+            return 1
     if args.tier == "campaign" and cfg.CAMPAIGN_REQUIRES_SURVEY:
         required = ["survey"] + required
 
@@ -91,6 +128,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "task": args.task,
         "tier": args.tier,
         "class": klass,
+        "class_why": class_why,
         "dial": cfg.CLASSES[klass],
         "why": args.why,
         "required_phases": required,
@@ -100,7 +138,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "config": {
             "claude_md": conf["claude_md"],
             "overrides": conf["overrides"],
-            "override_problems": conf["override_problems"],
+            "override_problems": problems,
             "merge_by": conf["merge_by"],
             "require_negative": conf["require_negative"],
             "release_model": release_model,
@@ -108,7 +146,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     }
     save_state(Path(args.state), state)
     print(json.dumps({"initialized": True, **state}, indent=2))
-    for p in conf["override_problems"]:
+    for p in problems:
         print(f"lifecycle: override problem: {p}", file=sys.stderr)
     return 0
 
@@ -153,7 +191,7 @@ def cmd_advance(args: argparse.Namespace) -> int:
     # it actually added one. Demanding a negative test for a doc fix or a demo program is how a
     # five-minute change grows a worthless test and a mutant run; `--no-new-guard` is the honest
     # answer when the change is covered by tests that already exist.
-    klass = state.get("class") or cfg.default_class(state["tier"])
+    klass = state.get("class") or cfg.default_class(required)
     needs_negative = (
         phase == "verify"
         and state["config"].get("require_negative", True)
@@ -197,9 +235,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     out = {
         "task": state["task"],
         "tier": state["tier"],
-        "class": state.get("class") or cfg.default_class(state["tier"]),
-        "dial": state.get("dial") or cfg.CLASSES[cfg.default_class(state["tier"])],
+        "class": state.get("class") or cfg.default_class(required),
+        "class_why": state.get("class_why", ""),
+        "dial": state.get("dial") or cfg.CLASSES[cfg.default_class(required)],
         "why": state["why"],
+        # True when verify was advanced with --no-new-guard: the negative test was waived, not run.
+        "verify_no_new_guard": bool(state["evidence"].get("verify", {}).get("no_new_guard")),
         "release_model": state["config"].get("release_model", "branch"),
         "completed": state["completed"],
         "remaining": remaining,
@@ -220,15 +261,19 @@ def cmd_summary(args: argparse.Namespace) -> int:
     remaining = [p for p in required if p not in state["completed"]]
     print(f"task:  {state['task']}")
     print(f"tier:  {state['tier']}  ({state['why']})")
-    klass = state.get("class") or cfg.default_class(state["tier"])
+    klass = state.get("class") or cfg.default_class(required)
     dial = state.get("dial") or cfg.CLASSES[klass]
-    print(f"class: {klass}")
+    class_why = state.get("class_why", "")
+    print(f"class: {klass}" + (f"  ({class_why})" if class_why else ""))
     print(f"  testing: {dial['testing']}")
     print(f"  review:  {dial['review']}")
     for p in required:
         done = p in state["completed"]
         mark = "x" if done else " "
         ev = state["evidence"].get(p, {}).get("text", "")
+        # A waived negative test must not read like one that was run.
+        if state["evidence"].get(p, {}).get("no_new_guard"):
+            ev += "  [no new guard — negative test waived]"
         print(f"  [{mark}] {p}{': ' + ev if ev else ''}")
     host_merges = state["config"].get("merge_by", "host") == "host"
     if remaining:
@@ -236,8 +281,15 @@ def cmd_summary(args: argparse.Namespace) -> int:
         # Name the NEXT thing, not just the set. "release" outstanding after a clean observe is a
         # decision waiting on a person; "deploy" outstanding means nothing has been proven yet.
         nxt = remaining[0]
+        observed = "deploy" in required and "observe" in required
         if nxt == "release":
-            print("Deployed and observed. The merge is the remaining step"
+            # Only claim what this lifecycle actually did: `undeployed` work and a change riding a
+            # release train reach `release` without ever being deployed.
+            done_so_far = (
+                "Deployed and observed." if observed
+                else "Not deployed by this lifecycle (nothing to deploy, or a later release carries it)."
+            )
+            print(done_so_far + " The merge is the remaining step"
                   + (" — the host makes that call." if host_merges else "."))
         elif nxt in ("deploy", "observe"):
             print("Not proven on real hardware yet. Deploy the BRANCH sha and observe before merging.")
@@ -264,7 +316,13 @@ def main() -> int:
         dest="klass",
         default=None,
         help="content | behaviour | interface | release — how much testing and review the change "
-             "gets (default: content for trivial, behaviour otherwise)",
+             "gets (default: behaviour if the tier has a verify phase, else content)",
+    )
+    p.add_argument(
+        "--class-why",
+        default="",
+        help="required when the class is lighter than the tier's default (content or release on "
+             "a tier that verifies): why this is not behaviour",
     )
     p.add_argument("--task", required=True, help="what you are doing")
     p.add_argument("--why", required=True, help="why that tier is the right one")

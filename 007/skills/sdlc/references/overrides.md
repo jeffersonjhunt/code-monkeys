@@ -29,7 +29,7 @@ is the same class of bug as a check that examines nothing.
 | `phases.<phase>` | `required` / `optional` / `skip` | force a phase on or off for every tier |
 | `release.merge_by` | `host` / `agent` | who merges, in the final `release` phase. Defaults to `host`. `land.merge_by` is still accepted as an alias — `land` stopped meaning "merge" when release became its own phase, and renaming outright would have silently un-configured projects using the old name |
 | `verify.require_negative` | `true` / `false` | whether `verify` evidence must mention a negative test. Only ever asked of `behaviour` and `interface` classes, and waived per change by `advance verify --no-new-guard` |
-| `release.model` | `branch` / `train` | `branch` (default): each change is deployed from its branch and observed before it merges. `train`: an ordinary change drops `deploy` and `observe` and merges on the owner's word after verify and review; a `release`-class lifecycle later carries the batch through deploy and observe. See [`release.md`](release.md) |
+| `release.model` | `branch` / `train` | `branch` (default): each change is deployed from its branch and observed before it merges. `train`: an ordinary change drops `deploy` and `observe` and merges on the owner's word after verify and review; a `release`-class lifecycle later carries the batch through deploy and observe. An explicit `phases.deploy: required` or `phases.observe: required` wins over `train` and is reported as a conflict. See [`release.md`](release.md) |
 
 ## Resolution order
 
@@ -51,6 +51,7 @@ different problem to solve.
 `release.model: train` does not loosen the last of these — it moves it. The change merges
 un-deployed, but the release that carries it still deploys a pinned build, observes it and proves
 its rollback before anything is called shipped, and production still waits for the owner's word.
+`lifecycle.py init --class release` refuses a tier whose phases lack `deploy` or `observe`.
 
 ## Project rulings belong here too
 

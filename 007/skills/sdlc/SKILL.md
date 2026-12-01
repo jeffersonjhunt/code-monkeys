@@ -79,8 +79,15 @@ The tier fixes the phases. The class fixes how heavy they are.
 
 A `content` change gets **no new guard test, no negative test, no mutant, no full gate and no review
 round**, whatever its tier. A one-line fix to a demo program that ships is `content`: edit, rebuild,
-run the suite that boots it, land. `--class` defaults to `content` for `trivial` and `behaviour`
-otherwise; `trivial` refuses any other class, because it has no verify or review to carry one.
+run the suite that boots it, land.
+
+`--class` defaults to `behaviour` for any tier with a verify phase and `content` otherwise. Three
+refusals keep the dial honest:
+
+- A tier with no verify phase (`trivial`) carries only `content`.
+- Declaring `content` or `release` on a tier that verifies switches off the guard gate, so it needs
+  `--class-why "..."` — the same justification the tier needs. It is shown by `status` and `summary`.
+- `release` needs a tier that requires `deploy` and `observe`.
 
 The owner sets the dial. If they say a class of work is getting too much process, that is a ruling
 — write it into the project's `CLAUDE.md` and stop doing it.
@@ -253,6 +260,7 @@ directory that looks like a deployment artifact. Exit non-zero names what to do 
 
 ```bash
 python scripts/lifecycle.py init --tier campaign --class behaviour --task "stamp all config images" --why "24 artifacts, 5 hosts"
+python scripts/lifecycle.py init --tier standard --class content --class-why "one-line demo program fix" --task "fix sunset demo" --why "ships in the catalog"
 python scripts/lifecycle.py advance implement --evidence "3 commits on branch"
 python scripts/lifecycle.py advance verify --evidence "negative test: gate fails on main, passes on branch"
 python scripts/lifecycle.py advance verify --no-new-guard --evidence "mapped suites pass; no guard added"   # instead
@@ -263,9 +271,12 @@ python scripts/lifecycle.py summary
 ```
 
 `advance` refuses a phase whose prerequisites are unmet — `land` before `verify` has evidence, and
-`release` before `deploy` and `observe` have theirs. `--evidence` is a free-text claim about what was actually done; it is recorded, not
+`release` before `deploy` and `observe` have theirs, where the lifecycle requires them (an
+`undeployed` tier, or an ordinary change under `release.model: train`, does not). `--evidence` is a free-text claim about what was actually done; it is recorded, not
 validated — the point is that the claim exists and is attributable. For `behaviour` and `interface`
-classes, `verify` evidence must mention a negative test or be given with `--no-new-guard`.
+classes, `verify` evidence must mention a negative test or be given with `--no-new-guard`; the
+waiver is recorded and shown by `summary` and `status` (`verify_no_new_guard`), so a waived check
+never reads like one that ran.
 
 State lives in `.sdlc-state.json` **at the repo root**, so it is found from any subdirectory;
 `status` prints its resolved path. Override with `--state`, which is taken exactly as given.

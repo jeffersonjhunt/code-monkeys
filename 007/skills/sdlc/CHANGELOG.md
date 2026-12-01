@@ -6,16 +6,20 @@ Folded in the lessons of a weeks-long multi-agent campaign whose single biggest 
 process had been scaled to the recipe instead of the risk — and this skill was doing the same.
 
 - **The class dial.** `lifecycle.py init --class content|behaviour|interface|release` sets how much
-  testing and review a change gets; the tier still sets which phases apply. Defaults to `content`
-  for `trivial` and `behaviour` otherwise, so existing invocations and in-flight state files behave
-  as before. `trivial` refuses any class but `content`.
+  testing and review a change gets; the tier still sets which phases apply. Defaults to `behaviour`
+  for any tier with a verify phase and `content` otherwise, so existing invocations and in-flight
+  state files behave as before. A tier without verify carries only `content`; `content` or `release`
+  on a tier that verifies needs `--class-why`; `release` needs a tier with `deploy` and `observe`.
 - **The negative-test gate is scoped.** `verify` asks for a negative-test claim only from
   `behaviour` and `interface` lifecycles, and `advance verify --no-new-guard` records that the
-  change added no guard to prove. Before, every tier with a verify phase had to claim one — a doc
-  fix or a demo program included.
+  change added no guard to prove — shown by `summary` and `status`, so a waiver never reads like a
+  check that ran. Before, every tier with a verify phase had to claim one — a doc fix or a demo
+  program included.
 - **Release trains.** New override `release.model: train`: an ordinary change drops `deploy` and
   `observe` and merges on the owner's word; a `release`-class lifecycle carries the batch through
-  staging, observation and a rollback drill.
+  staging, observation and a rollback drill. An explicit `phases.deploy: required` wins over
+  `train` and the conflict is reported. `summary` no longer says "Deployed and observed" for a
+  lifecycle that never deploys.
 - **Verify rewritten** around proportion: test what changed, one gate per branch, one gate per host,
   measurements are records not guards, mutants rarely. The silent-failure rules stay for every class.
 - "If unsure, take the tier with more phases" is gone; ask instead.

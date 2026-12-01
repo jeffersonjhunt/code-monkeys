@@ -80,10 +80,12 @@ CLASSES = {
 # Classes whose `verify` evidence must claim a negative test (or say no guard was added).
 NEGATIVE_CLASSES = {"behaviour", "interface"}
 
-# When `init` is not told the class: a tier with no verify phase is content; anything else is
-# treated as behaviour, which is what every lifecycle was before the class existed.
-def default_class(tier: str) -> str:
-    return "content" if tier == "trivial" else "behaviour"
+# When `init` is not told the class — and for state files written before the class existed: a
+# lifecycle with a verify phase is behaviour (what every such lifecycle was before), one without is
+# content. Keyed on the PHASES, not the tier's name: a project may override `trivial` to include
+# verify, and that lifecycle must keep its gate.
+def default_class(phases) -> str:
+    return "behaviour" if "verify" in phases else "content"
 
 
 SENTINEL_BEGIN = "<!-- sdlc:begin -->"

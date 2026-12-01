@@ -444,9 +444,12 @@ def test_preflight_plain_format():
 # --- v1.3.0: the class dial -----------------------------------------------------------
 
 
-def init_class(state, klass, tier="standard", cwd=None):
-    return run(LIFECYCLE, "--state", state, "init", "--tier", tier, "--class", klass,
-               "--task", "t", "--why", "because", cwd=cwd)
+def init_class(state, klass, tier="standard", cwd=None, class_why="it is"):
+    args = [LIFECYCLE, "--state", state, "init", "--tier", tier, "--class", klass,
+            "--task", "t", "--why", "because"]
+    if class_why:
+        args += ["--class-why", class_why]
+    return run(*args, cwd=cwd)
 
 
 def walk_to_verify(state):
@@ -483,10 +486,11 @@ def test_trivial_cannot_carry_a_class_that_needs_verification():
     """The cheap misclassification — behaviour dressed as trivial — is the one refused."""
     with tempfile.TemporaryDirectory() as d:
         state = str(Path(d) / "s.json")
-        r = init_class(state, "behaviour", tier="trivial")
-        assert r.returncode == 1
-        assert "trivial" in r.stderr
-        assert init_class(state, "content", tier="trivial").returncode == 0
+        for klass in ("behaviour", "interface", "release"):
+            r = init_class(state, klass, tier="trivial")
+            assert r.returncode == 1, klass
+            assert "no verify phase" in r.stderr
+        assert init_class(state, "content", tier="trivial", class_why="").returncode == 0
 
 
 def test_content_class_is_not_asked_for_a_negative_test():
@@ -539,7 +543,7 @@ def test_state_written_before_the_class_existed_still_works():
         state = Path(d) / "s.json"
         init(str(state))
         old = json.loads(state.read_text())
-        del old["class"], old["dial"]
+        del old["class"], old["dial"], old["class_why"], old["config"]["release_model"]
         state.write_text(json.dumps(old))
         walk_to_verify(str(state))
         assert advance(str(state), "verify", "all green").returncode == 1
@@ -598,3 +602,130 @@ def test_references_named_in_skill_md_exist():
     for name in ("testing", "owner-loop", "release", "interfaces", "environment", "overrides"):
         assert f"references/{name}.md" in skill, name
         assert (ROOT / "sdlc" / "references" / f"{name}.md").is_file(), name
+
+
+# --- v1.3.0 review round 1 fixes ------------------------------------------------------
+
+VERIFYING_TRIVIAL = """<!-- sdlc:begin -->
+tiers.trivial.phases: isolate, implement, verify, land, release
+<!-- sdlc:end -->
+"""
+
+
+def test_lighter_class_on_a_verifying_tier_must_be_justified():
+    """F1: declaring content/release switches the guard gate off, so it needs a reason on record."""
+    with tempfile.TemporaryDirectory() as d:
+        state = str(Path(d) / "s.json")
+        for klass in ("content", "release"):
+            r = init_class(state, klass, class_why="")
+            assert r.returncode == 1, klass
+            assert "--class-why" in r.stderr
+            assert init_class(state, klass, class_why="   ").returncode == 1  # blank is not a reason
+        # behaviour/interface are not lighter: no reason asked
+        assert init_class(state, "behaviour", class_why="").returncode == 0
+        assert init_class(state, "interface", class_why="").returncode == 0
+
+        out = json.loads(init_class(state, "content", class_why="one-line demo fix").stdout)
+        assert out["class_why"] == "one-line demo fix"
+        assert json.loads(run(LIFECYCLE, "--state", state, "status").stdout)["class_why"] == "one-line demo fix"
+        assert "class: content  (one-line demo fix)" in run(LIFECYCLE, "--state", state, "summary").stdout
+
+
+def test_waived_negative_test_is_visible_in_summary_and_status():
+    """F2: a waived check must not read like one that ran."""
+    with tempfile.TemporaryDirectory() as d:
+        state = str(Path(d) / "s.json")
+        init_class(state, "behaviour")
+        walk_to_verify(state)
+        assert json.loads(run(LIFECYCLE, "--state", state, "status").stdout)["verify_no_new_guard"] is False
+        run(LIFECYCLE, "--state", state, "advance", "verify", "--no-new-guard", "--evidence", "suites green")
+        assert "negative test waived" in run(LIFECYCLE, "--state", state, "summary").stdout
+        assert json.loads(run(LIFECYCLE, "--state", state, "status").stdout)["verify_no_new_guard"] is True
+
+    with tempfile.TemporaryDirectory() as d:  # control: a verify that passed the gate carries no mark
+        state = str(Path(d) / "s.json")
+        init_class(state, "behaviour")
+        walk_to_verify(state)
+        advance(state, "verify", "negative test: fails without the fix")
+        assert "waived" not in run(LIFECYCLE, "--state", state, "summary").stdout
+
+
+def test_release_class_must_be_able_to_deploy_and_observe():
+    """F3: the release observes on behalf of what it carries; one that cannot is refused."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = str(root / "s.json")
+        r = init_class(state, "release", tier="undeployed", cwd=root)
+        assert r.returncode == 1
+        assert "needs deploy and observe" in r.stderr
+
+        (root / "CLAUDE.md").write_text(
+            "<!-- sdlc:begin -->\nrelease.model: train\n"
+            "tiers.standard.phases: intake, implement, verify, release\n<!-- sdlc:end -->\n")
+        assert init_class(state, "release", cwd=root).returncode == 1
+
+        (root / "CLAUDE.md").write_text(TRAIN_BLOCK)
+        assert init_class(state, "release", cwd=root).returncode == 0
+        out = json.loads(init_class(state, "release", tier="campaign", cwd=root).stdout)
+        assert out["required_phases"][0] == "survey"
+        assert {"deploy", "observe"} <= set(out["required_phases"])
+
+
+def test_train_with_campaign_keeps_survey_and_drops_deploy_for_ordinary_work():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "CLAUDE.md").write_text(TRAIN_BLOCK)
+        out = json.loads(init_class(str(root / "s.json"), "behaviour", tier="campaign", cwd=root).stdout)
+        assert out["required_phases"][0] == "survey"
+        assert "deploy" not in out["required_phases"] and "observe" not in out["required_phases"]
+
+
+def test_summary_does_not_claim_a_deploy_that_never_happened():
+    """F4: under train (and for undeployed) `release` is reached without deploying."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = str(root / "s.json")
+        (root / "CLAUDE.md").write_text(TRAIN_BLOCK)
+        init_class(state, "behaviour", cwd=root)
+        for p in ("intake", "plan", "isolate", "implement"):
+            advance(state, p, cwd=root)
+        advance(state, "verify", "negative test fails without the fix", cwd=root)
+        advance(state, "review", cwd=root)
+        advance(state, "land", cwd=root)
+        out = run(LIFECYCLE, "--state", state, "summary", cwd=root).stdout
+        assert "Deployed and observed" not in out
+        assert "Not deployed by this lifecycle" in out
+
+
+def test_class_default_and_gate_follow_the_phases_not_the_tier_name():
+    """F5: a project that makes `trivial` verify keeps the gate, for new and pre-1.3 state alike."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = root / "s.json"
+        (root / "CLAUDE.md").write_text(VERIFYING_TRIVIAL)
+        out = json.loads(init(str(state), tier="trivial", cwd=root).stdout)
+        assert out["class"] == "behaviour"
+        assert init_class(str(state), "behaviour", tier="trivial", cwd=root, class_why="").returncode == 0
+
+        # pre-1.3 state of the same shape: no class keys at all
+        init(str(state), tier="trivial", cwd=root)
+        old = json.loads(state.read_text())
+        del old["class"], old["dial"], old["class_why"], old["config"]["release_model"]
+        state.write_text(json.dumps(old))
+        for p in ("isolate", "implement"):
+            advance(str(state), p, cwd=root)
+        assert advance(str(state), "verify", "all green", cwd=root).returncode == 1
+
+
+def test_explicit_required_phase_wins_over_train_and_the_conflict_is_reported():
+    """F6"""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "CLAUDE.md").write_text(
+            "<!-- sdlc:begin -->\nrelease.model: train\nphases.deploy: required\n<!-- sdlc:end -->\n")
+        r = init_class(str(root / "s.json"), "behaviour", cwd=root)
+        out = json.loads(r.stdout)
+        assert "deploy" in out["required_phases"]        # the explicit key wins
+        assert "observe" not in out["required_phases"]   # train still applies where unopposed
+        assert any("phases.deploy" in p for p in out["config"]["override_problems"])
+        assert "phases.deploy" in r.stderr
