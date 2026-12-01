@@ -28,7 +28,8 @@ is the same class of bug as a check that examines nothing.
 | `tiers.<tier>.phases` | comma-separated phase names | exactly which phases that tier requires |
 | `phases.<phase>` | `required` / `optional` / `skip` | force a phase on or off for every tier |
 | `release.merge_by` | `host` / `agent` | who merges, in the final `release` phase. Defaults to `host`. `land.merge_by` is still accepted as an alias — `land` stopped meaning "merge" when release became its own phase, and renaming outright would have silently un-configured projects using the old name |
-| `verify.require_negative` | `true` / `false` | whether `verify` evidence must mention a negative test |
+| `verify.require_negative` | `true` / `false` | whether `verify` evidence must mention a negative test. Only ever asked of `behaviour` and `interface` classes, and waived per change by `advance verify --no-new-guard` |
+| `release.model` | `branch` / `train` | `branch` (default): each change is deployed from its branch and observed before it merges. `train`: an ordinary change drops `deploy` and `observe` and merges on the owner's word after verify and review; a `release`-class lifecycle later carries the batch through deploy and observe. See [`release.md`](release.md) |
 
 ## Resolution order
 
@@ -46,3 +47,14 @@ override that is not being applied is visible rather than mysterious.
 artifact as a workspace**, and **never merging before the candidate has been deployed and observed**
 where those phases apply. Those are not policy knobs; a project that needs to violate them has a
 different problem to solve.
+
+`release.model: train` does not loosen the last of these — it moves it. The change merges
+un-deployed, but the release that carries it still deploys a pinned build, observes it and proves
+its rollback before anything is called shipped, and production still waits for the owner's word.
+
+## Project rulings belong here too
+
+The class dial has defaults, and an owner will tune them ("no mutants here", "this browser gets a
+smoke test only", "sanitizer suites only for a release whose core changed"). Write each ruling in
+the project's `CLAUDE.md` next to the block, with its date and the reason, so the next agent starts
+from the ruling instead of rediscovering it by annoying the owner.

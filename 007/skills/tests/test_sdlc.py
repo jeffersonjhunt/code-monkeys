@@ -439,3 +439,162 @@ def test_preflight_plain_format():
         r = run(PREFLIGHT, "--path", str(repo), "--format", "plain")
         assert "NOT SAFE" in r.stdout
         assert "git switch -c" in r.stdout
+
+
+# --- v1.3.0: the class dial -----------------------------------------------------------
+
+
+def init_class(state, klass, tier="standard", cwd=None):
+    return run(LIFECYCLE, "--state", state, "init", "--tier", tier, "--class", klass,
+               "--task", "t", "--why", "because", cwd=cwd)
+
+
+def walk_to_verify(state):
+    for p in ("intake", "plan", "isolate", "implement"):
+        assert advance(state, p).returncode == 0
+
+
+def test_class_defaults_follow_the_tier():
+    with tempfile.TemporaryDirectory() as d:
+        state = str(Path(d) / "s.json")
+        assert json.loads(init(state, tier="trivial").stdout)["class"] == "content"
+        assert json.loads(init(state, tier="standard").stdout)["class"] == "behaviour"
+        assert json.loads(init(state, tier="undeployed").stdout)["class"] == "behaviour"
+
+
+def test_init_prints_the_dial_for_the_class():
+    with tempfile.TemporaryDirectory() as d:
+        state = str(Path(d) / "s.json")
+        out = json.loads(init_class(state, "content").stdout)
+        assert out["class"] == "content"
+        assert "none" in out["dial"]["review"]
+        st = json.loads(run(LIFECYCLE, "--state", state, "status").stdout)
+        assert st["class"] == "content" and st["dial"] == out["dial"]
+
+
+def test_unknown_class_is_refused():
+    with tempfile.TemporaryDirectory() as d:
+        r = init_class(str(Path(d) / "s.json"), "cosmetic")
+        assert r.returncode == 1
+        assert "unknown class" in r.stderr
+
+
+def test_trivial_cannot_carry_a_class_that_needs_verification():
+    """The cheap misclassification — behaviour dressed as trivial — is the one refused."""
+    with tempfile.TemporaryDirectory() as d:
+        state = str(Path(d) / "s.json")
+        r = init_class(state, "behaviour", tier="trivial")
+        assert r.returncode == 1
+        assert "trivial" in r.stderr
+        assert init_class(state, "content", tier="trivial").returncode == 0
+
+
+def test_content_class_is_not_asked_for_a_negative_test():
+    """A demo fix that ships is standard-tier content: verify without proving a guard."""
+    with tempfile.TemporaryDirectory() as d:
+        state = str(Path(d) / "s.json")
+        init_class(state, "content")
+        walk_to_verify(state)
+        assert advance(state, "verify", "rebuilt the demo; its boot suite passes").returncode == 0
+
+
+def test_release_class_is_not_asked_for_a_negative_test():
+    with tempfile.TemporaryDirectory() as d:
+        state = str(Path(d) / "s.json")
+        init_class(state, "release")
+        walk_to_verify(state)
+        assert advance(state, "verify", "quick tier green on the release sha").returncode == 0
+
+
+def test_behaviour_and_interface_still_need_a_negative_test_or_no_new_guard():
+    for klass in ("behaviour", "interface"):
+        with tempfile.TemporaryDirectory() as d:
+            state = str(Path(d) / "s.json")
+            init_class(state, klass)
+            walk_to_verify(state)
+            r = advance(state, "verify", "ran the mapped suites, all green")
+            assert r.returncode == 1, klass
+            assert "--no-new-guard" in r.stderr  # the refusal names the honest way out
+
+            r = run(LIFECYCLE, "--state", state, "advance", "verify", "--no-new-guard",
+                    "--evidence", "ran the mapped suites, all green; no guard added")
+            assert r.returncode == 0, r.stderr
+            saved = json.loads(Path(state).read_text())
+            assert saved["evidence"]["verify"]["no_new_guard"] is True  # attributable
+
+
+def test_no_new_guard_is_refused_outside_verify():
+    with tempfile.TemporaryDirectory() as d:
+        state = str(Path(d) / "s.json")
+        init_class(state, "behaviour")
+        r = run(LIFECYCLE, "--state", state, "advance", "intake", "--no-new-guard",
+                "--evidence", "x")
+        assert r.returncode == 1
+        assert "only applies to the verify phase" in r.stderr
+
+
+def test_state_written_before_the_class_existed_still_works():
+    """An in-flight lifecycle from 1.2 has no class key: it behaves as it did (behaviour)."""
+    with tempfile.TemporaryDirectory() as d:
+        state = Path(d) / "s.json"
+        init(str(state))
+        old = json.loads(state.read_text())
+        del old["class"], old["dial"]
+        state.write_text(json.dumps(old))
+        walk_to_verify(str(state))
+        assert advance(str(state), "verify", "all green").returncode == 1
+        assert json.loads(run(LIFECYCLE, "--state", str(state), "status").stdout)["class"] == "behaviour"
+        assert "class: behaviour" in run(LIFECYCLE, "--state", str(state), "summary").stdout
+
+
+# --- v1.3.0: release trains -----------------------------------------------------------
+
+TRAIN_BLOCK = """# project
+
+<!-- sdlc:begin -->
+release.model: train
+<!-- sdlc:end -->
+"""
+
+
+def test_release_train_moves_deploy_and_observe_to_the_release_lifecycle():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = str(root / "s.json")
+
+        # Default model: an ordinary standard change deploys and observes itself.
+        out = json.loads(init_class(state, "behaviour", cwd=root).stdout)
+        assert {"deploy", "observe"} <= set(out["required_phases"])
+        assert out["config"]["release_model"] == "branch"
+
+        (root / "CLAUDE.md").write_text(TRAIN_BLOCK)
+        out = json.loads(init_class(state, "behaviour", cwd=root).stdout)
+        assert "deploy" not in out["required_phases"]
+        assert "observe" not in out["required_phases"]
+        assert {"verify", "review", "release"} <= set(out["required_phases"])  # still gated
+
+        # ...and the release itself keeps both: nothing ships un-observed.
+        out = json.loads(init_class(state, "release", cwd=root).stdout)
+        assert {"deploy", "observe"} <= set(out["required_phases"])
+        idx = out["required_phases"].index
+        assert idx("deploy") < idx("observe") < idx("release")
+
+
+def test_release_model_rejects_an_unknown_value():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "CLAUDE.md").write_text(TRAIN_BLOCK.replace("train", "express"))
+        r = init_class(str(root / "s.json"), "behaviour", cwd=root)
+        out = json.loads(r.stdout)
+        assert out["config"]["release_model"] == "branch"  # bad value is not applied...
+        assert any("release.model" in p for p in out["config"]["override_problems"])  # ...and is reported
+
+
+# --- v1.3.0: the references ship ------------------------------------------------------
+
+
+def test_references_named_in_skill_md_exist():
+    skill = (ROOT / "sdlc" / "SKILL.md").read_text()
+    for name in ("testing", "owner-loop", "release", "interfaces", "environment", "overrides"):
+        assert f"references/{name}.md" in skill, name
+        assert (ROOT / "sdlc" / "references" / f"{name}.md").is_file(), name

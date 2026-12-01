@@ -1,5 +1,27 @@
 # Changelog — sdlc
 
+## [1.3.0] - 2026-12-01
+
+Folded in the lessons of a weeks-long multi-agent campaign whose single biggest finding was that
+process had been scaled to the recipe instead of the risk — and this skill was doing the same.
+
+- **The class dial.** `lifecycle.py init --class content|behaviour|interface|release` sets how much
+  testing and review a change gets; the tier still sets which phases apply. Defaults to `content`
+  for `trivial` and `behaviour` otherwise, so existing invocations and in-flight state files behave
+  as before. `trivial` refuses any class but `content`.
+- **The negative-test gate is scoped.** `verify` asks for a negative-test claim only from
+  `behaviour` and `interface` lifecycles, and `advance verify --no-new-guard` records that the
+  change added no guard to prove. Before, every tier with a verify phase had to claim one — a doc
+  fix or a demo program included.
+- **Release trains.** New override `release.model: train`: an ordinary change drops `deploy` and
+  `observe` and merges on the owner's word; a `release`-class lifecycle carries the batch through
+  staging, observation and a rollback drill.
+- **Verify rewritten** around proportion: test what changed, one gate per branch, one gate per host,
+  measurements are records not guards, mutants rarely. The silent-failure rules stay for every class.
+- "If unsure, take the tier with more phases" is gone; ask instead.
+- New sections *Working with the owner* and *Git*, and five references: `testing.md`,
+  `owner-loop.md`, `release.md`, `interfaces.md`, `environment.md`.
+
 ## [1.2.1] - 2026-08-07
 
 - Description names the release phase; it had lagged the v1.2.0 phase split.
