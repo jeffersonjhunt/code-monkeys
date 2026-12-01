@@ -74,10 +74,21 @@ Produce findings as a JSON array:
     "category": "security",
     "location": "auth.py:42",
     "description": "SQL injection via f-string interpolation in query builder",
-    "suggestion": "Use parameterized queries with cursor.execute(sql, params)"
+    "suggestion": "Use parameterized queries with cursor.execute(sql, params)",
+    "realism": "real",
+    "lineage": "new",
+    "verdict": "fix before release, ~5 lines"
   }
 ]
 ```
+
+`realism`, `lineage` and `verdict` are optional but asked for:
+- **realism** — `real` (bites in normal use), `guard` (worth a check, unlikely to bite),
+  `contrived` (needs an input nobody produces). Keep contrived few; do not pad.
+- **lineage** — `new`, or `revision-of:<id>` if the finding exists because of an earlier fix.
+- **verdict** — fix now or document, and roughly how big the fix is.
+
+Check every claim against the code itself, not against design notes or comments describing it.
 
 Severity scale:
 - **critical** — Exploitable vulnerability, data loss, or crash in normal operation
@@ -95,3 +106,4 @@ When re-reviewing after author responses:
 2. **Disputed findings**: Re-evaluate given the author's rationale. Either drop or escalate.
 3. **New code**: Review any new code introduced by fixes with the same adversarial lens.
 4. Only report genuinely new or unresolved issues — do not repeat resolved findings.
+5. Tag anything that exists because of a fix as `"lineage": "revision-of:<id>"`.
