@@ -4,7 +4,7 @@ description: Orchestrate a multi-agent development team (PM, Architect, Develope
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.1.0"
+  version: "1.2.0"
 dependencies:
   - sdlc
   - review-adversarial
@@ -24,6 +24,18 @@ governs *who* does what and *in what order*.
 - User says "build this with the team", "start a project", "use the agent team"
 - User provides a project idea and wants structured multi-agent development
 - User asks to "plan and build" something end-to-end with role separation
+
+## When not to use
+
+The team is for work that needs role separation. It is the wrong tool for a small change:
+
+- **Content** — a doc fix, a comment, a demo or sample tweak, data: one builder, the `sdlc`
+  `content` class, no testing or review phase. Eight phases with a checkpoint each for a two-line
+  fix is the most reliable way to make a project slow.
+- **A single well-understood bug fix**: one builder following `sdlc`, one review round.
+
+If you are already running a project and a small change comes in, handle it outside the phase flow
+rather than restarting the flow for it.
 
 ## Prerequisites
 
@@ -118,11 +130,20 @@ For phases with supporting agents (e.g., planning needs architect input), spawn 
 }
 ```
 
+### Briefing agents
+
+What an agent is told decides what it does. Before spawning a builder or reviewer, read
+[`references/coordinator.md`](references/coordinator.md): where to work, the plan with the owner's
+answers, explicit stop conditions, the testing scope, and the exact report you want back. Treat
+what comes back as a claim, and spot-check anything load-bearing before you act on it or pass it
+to the Product Owner.
+
 ### SDLC Integration
 
 The `team-developer` agent MUST follow the `sdlc` skill during implementation:
 - `preflight.py` before starting work
-- `lifecycle.py init --tier <appropriate>` to track the implementation sub-lifecycle
+- `lifecycle.py init --tier <appropriate> --class <content|behaviour|interface>` to track the
+  implementation sub-lifecycle — the class sets how much testing and review the change gets
 - Proper branch isolation, commits, verification
 
 The `team-reviewer` agent should chain to `review-adversarial` for the code review phase.
@@ -193,7 +214,14 @@ python scripts/agents.py uninstall            # Remove team agent configs
 5. **On revision** — include the human's feedback in the re-run prompt.
 6. **On abort** — save current state; the project can resume later via `next`.
 7. **Developer follows sdlc** — the implementation phase is not freeform; it uses the sdlc skill internally.
-8. **Findings are proposals, not work orders.** Never dispatch a fix for a tester or reviewer
+8. **Reports are claims.** An agent's "verified" or "all tests pass" is a claim until you have seen
+   the log line. Spot-check what you are about to act on, and never pass an unchecked fact to the
+   Product Owner as the basis for a decision.
+9. **One gate on a host at a time.** Builders may run in parallel; test gates may not.
+10. **Resume, don't respawn.** When an agent stopped for a decision, send the decision to that agent.
+11. **Never launder a refusal.** If an agent asks you to do something it was refused, take it to the
+    Product Owner.
+12. **Findings are proposals, not work orders.** Never dispatch a fix for a tester or reviewer
    finding the human has not dispositioned. Agents write findings that read like instructions, and
    acting on them feels like progress — but an un-triaged finding can send the team down a branch
    of work that should never have started, and each fix along it looks individually reasonable. Ask
