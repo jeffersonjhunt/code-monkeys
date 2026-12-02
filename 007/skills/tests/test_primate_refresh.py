@@ -73,6 +73,10 @@ def F(tmp_path: Path):
         "HOME": str(home), "PATH": f"{bin_}:{os.environ['PATH']}", "PRIMATE_REFRESH_SSH": str(bin_ / "ssh"),
         "PRIMATE_REFRESH_CONF": str(tmp_path / "none.conf"), "CM_DIR": "~/cm", "CM_REF": "origin/master",
         "LOG_DIR": "runs", "CPU_ARM64_HOST": "armbox", "FAKE_IT": str(it),
+        # the script's remote preamble puts /usr/local/bin FIRST; where that holds a real docker (inside a primate,
+        # a Mac with Docker Desktop) it would be found before the fake above and verify would ask a real registry.
+        # (Not "": run() drops empty values, which would silently restore the default.)
+        "PRIMATE_REFRESH_PATH_PREFIX": str(bin_),
     }
     for k in ("CPU_AMD64_HOST", "GPU_AMD64_HOST", "GPU_ARM64_HOST", "GD_REGISTRY_PASSWORD_FILE", "PUSH_SECRET_FILE",
               "BUSY_CHECK_CMD", "MANIFEST_HOST"):
@@ -379,3 +383,23 @@ def test_verify_compares_in_utc_whatever_offset_the_builder_stamped(F):
     assert r.returncode == 1 and "arm64 built 2026-11-20T17:13:19Z" in r.stdout and "amd64 built" not in r.stdout
     r = run(F, "verify", "--since", "2026-11-20T11:14:00-06:00", **env)           # the same instant, written in CST
     assert r.returncode == 1 and "arm64 built 2026-11-20T17:13:19Z" in r.stdout
+
+
+def test_remote_path_prefix_default_and_seam(F):
+    """The default preamble still puts the Mac docker locations first; the seam replaces the list."""
+    def sent(prefix):
+        (F["log"] / "argv").unlink(missing_ok=True)
+        e = {k: v for k, v in {**os.environ, **F["env"]}.items() if v != ""}
+        e.pop("PRIMATE_REFRESH_PATH_PREFIX")
+        if prefix is not None:
+            e["PRIMATE_REFRESH_PATH_PREFIX"] = prefix
+        r = subprocess.run(["bash", SCRIPT, "preflight"], capture_output=True, text=True, env=e, timeout=60)
+        assert (F["log"] / "argv").is_file(), r.stdout + r.stderr
+        return (F["log"] / "argv").read_text().replace("\\", "")
+
+    default = sent(None)
+    assert "PATH=/usr/local/bin:$HOME/.local/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH" in default
+    custom = sent("/opt/x")
+    assert "PATH=/opt/x:$PATH" in custom and "/usr/local/bin" not in custom
+    none = sent("")                                   # set but empty: prepend nothing, and no stray leading ":"
+    assert "export PATH=$PATH" in none and "/usr/local/bin" not in none

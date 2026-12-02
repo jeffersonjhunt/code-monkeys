@@ -78,8 +78,13 @@ need_config() {
 # rsh HOST SCRIPT [ARG...] -- run SCRIPT under bash on HOST with a login-grade PATH; args quoted, never interpolated
 rsh() {
   local h=$1 s=$2; shift 2
-  local pre='export PATH=/usr/local/bin:$HOME/.local/bin:/Applications/Docker.app/Contents/Resources/bin:$PATH
-xp() { case $1 in "~/"*) printf "%s\n" "$HOME/${1#\~/}";; *) printf "%s\n" "$1";; esac; }
+  # Non-login ssh on a Mac has none of these on PATH. PRIMATE_REFRESH_PATH_PREFIX replaces the list (empty =
+  # prepend nothing): the tests' seam, like PRIMATE_REFRESH_SSH -- without it a real /usr/local/bin/docker on
+  # the machine running the tests (every primate has one) is found before their fake. $HOME is left for the
+  # remote shell to expand.
+  local prefix=${PRIMATE_REFRESH_PATH_PREFIX-'/usr/local/bin:$HOME/.local/bin:/Applications/Docker.app/Contents/Resources/bin'}
+  local pre="export PATH=${prefix:+$prefix:}\$PATH
+"'xp() { case $1 in "~/"*) printf "%s\n" "$HOME/${1#\~/}";; *) printf "%s\n" "$1";; esac; }
 '
   "$SSH" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=60 "${SSH_USER:+$SSH_USER@}$h" \
     "bash -c $(printf %q "$pre$s") primate-refresh$(printf ' %q' "$@")"

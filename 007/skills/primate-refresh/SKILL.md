@@ -4,7 +4,7 @@ description: Rebuild the whole primate family and publish it to the fleet regist
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.0.2"
+  version: "1.0.3"
 ---
 
 # primate-refresh

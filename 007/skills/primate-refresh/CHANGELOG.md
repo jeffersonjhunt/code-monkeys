@@ -1,5 +1,12 @@
 # Changelog — primate-refresh
 
+## [1.0.3] - 2026-12-01
+
+- Tests: `PRIMATE_REFRESH_PATH_PREFIX` replaces the list of directories the remote preamble prepends to `PATH`
+  (empty = none). The default is unchanged. Without the seam, two `verify` tests found a real
+  `/usr/local/bin/docker` before their fake wherever one exists (inside a primate, a Mac with Docker Desktop)
+  and asked a real registry for `reg.example`.
+
 ## [1.0.2] - 2026-11-21
 
 - Rule 6: the `cuda-*` legs resolve their upstream versions at build time; a multi-arch `<name>:<version>` is
