@@ -45,6 +45,49 @@ DEFAULT_TIERS = {
 # is how a "just add a label" rebuild turns out to also move the software underneath it.
 CAMPAIGN_REQUIRES_SURVEY = True
 
+# The dial. A tier says WHICH PHASES apply; the class says HOW MUCH testing and review the change
+# gets inside them. They are separate questions: a one-line demo fix and an interface change can
+# both be `standard`, and giving them the same ceremony is how a two-line change comes to cost an
+# hour. Text here is advice printed by `init`/`status`; the only thing the class ENFORCES is whether
+# `verify` needs a negative-test claim (NEGATIVE_CLASSES).
+CLASSES = {
+    "content": {
+        "what": "docs, comments, demo/sample programs, data — nothing that decides behaviour",
+        "testing": "rebuild what carries it; run the one suite that directly exercises it, or none",
+        "review": "none — read your own diff",
+        "guards": "no new guard tests, no negative test, no mutants",
+    },
+    "behaviour": {
+        "what": "code that decides what the system does",
+        "testing": "the suites mapped to what changed, per unit; ONE gate at the end of the branch",
+        "review": "one adversarial round after the gate; a second only for real findings in a fix",
+        "guards": "a new guard must be shown to fail — unless that is obvious from reading it",
+    },
+    "interface": {
+        "what": "anything another program, repo or person builds against",
+        "testing": "as behaviour, plus every known consumer checked (grep them; build them if you can)",
+        "review": "review the PLAN first, then one round on the change, against the code",
+        "guards": "as behaviour; a breaking change goes to the owner before any code",
+    },
+    "release": {
+        "what": "moving already-merged work to a runtime",
+        "testing": "the tier the changed code needs — never re-run what already passed on the same code today",
+        "review": "none of the code; the decisions file is the thing to check",
+        "guards": "no new guards; a fix mid-release re-runs only the steps it touches",
+    },
+}
+
+# Classes whose `verify` evidence must claim a negative test (or say no guard was added).
+NEGATIVE_CLASSES = {"behaviour", "interface"}
+
+# When `init` is not told the class — and for state files written before the class existed: a
+# lifecycle with a verify phase is behaviour (what every such lifecycle was before), one without is
+# content. Keyed on the PHASES, not the tier's name: a project may override `trivial` to include
+# verify, and that lifecycle must keep its gate.
+def default_class(phases) -> str:
+    return "behaviour" if "verify" in phases else "content"
+
+
 SENTINEL_BEGIN = "<!-- sdlc:begin -->"
 SENTINEL_END = "<!-- sdlc:end -->"
 
@@ -55,6 +98,11 @@ KNOWN_KEYS = {
     # keeps working and resolve() prefers the new one.
     "land.merge_by": {"host", "agent"},
     "verify.require_negative": {"true", "false"},
+    # branch: each change is deployed from its own branch and observed before it merges (default).
+    # train:  changes merge on the owner's word after verify + review, and a later RELEASE lifecycle
+    #         (class `release`) carries a batch of them through deploy and observe. See
+    #         references/release.md.
+    "release.model": {"branch", "train"},
 }
 
 
@@ -175,6 +223,7 @@ def load(start: Path | None = None) -> dict:
             "release.merge_by", overrides.get("land.merge_by", "host")
         ),
         "require_negative": overrides.get("verify.require_negative", "true") == "true",
+        "release_model": overrides.get("release.model", "branch"),
     }
 
 
