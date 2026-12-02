@@ -39,6 +39,11 @@
 #                    Default: deploy iff a destination is configured.
 #   --list           print the clone/build/deploy plan, then exit (no network, no build).
 #
+# Waiting on a run: it writes its pid to ROOT/craft-all.pid while it runs (removed when it ends) and
+# ends the report with one line, "craft-all exit rc=<n> failed=<count>". Wait on the pid, then read
+# that line — a report without it is a run that was killed, not one that finished. Do not wait with
+# `pgrep -f craft-all.sh`: it matches every command line that mentions the name, the waiter's included.
+#
 # Artifacts land in each app's dist/release/; old version-stamped builds are kept, both
 # locally and at the destination (the deploy never deletes).
 set -u
@@ -197,6 +202,17 @@ if [ "$LIST" = 1 ]; then
 fi
 
 : > "$REPORT"
+PIDFILE="$ROOT/craft-all.pid"
+FAILED=0
+echo "$$" > "$PIDFILE"
+# The exit line is written from a trap so it is the last line however the script leaves; kill -9
+# leaves none, and that absence is the signal. Only remove a pid file that is still ours.
+finish() {
+  local rc=$?
+  say "craft-all exit rc=$rc failed=$FAILED  $(ts)"
+  [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"
+}
+trap finish EXIT
 say "craft-all $(ts)  root=$ROOT arch=$ARCH pull=$PULL package=$PACKAGE deploy=$([ "$DO_DEPLOY" = 1 ] && echo "$DEPLOY_DEST" || echo off)"
 
 # clone any manifest repos not yet present
@@ -278,6 +294,7 @@ for app in "${apps[@]}"; do
       fi
     fi
   fi
+  case "$rc" in 0|-) ;; *) FAILED=$((FAILED + 1)) ;; esac
   rows+=("$app|$br|${before:0:9}|${after:0:9}|$pullnote|$ver|$rc|$dmg|$drift|$dep|$fnote")
 done
 
