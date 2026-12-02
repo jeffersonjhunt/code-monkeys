@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1
+
+- **Waiting on a run no longer uses `pgrep -f craft-all.sh`.** That pattern matches every command line
+  that mentions the name — the waiting command's own included — so a waiter could wait on itself or on an
+  unrelated shell. `craft-all.sh` now writes `ROOT/craft-all.pid` while it runs (removed when it ends) and
+  ends the report with `craft-all exit rc=<n> failed=<count>`. Step 4 waits on the pid printed at launch
+  and reads that line; a report without it is a run that was killed.
+
 ## 1.2.0
 
 - Add **craft-fonts provisioning** so local builds match the official (CI) releases. Every Craft app

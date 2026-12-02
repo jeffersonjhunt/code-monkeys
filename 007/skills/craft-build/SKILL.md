@@ -4,7 +4,7 @@ description: Refresh the Craft macOS app builds — pull, cargo-build, package a
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.2.0"
+  version: "1.2.1"
 ---
 
 # craft-build
@@ -92,13 +92,23 @@ solidcraft      = git@github.com:<other-org>/solidcraft.git
    ssh "$TARGET" "bash '$CRAFT_ROOT/craft-all.sh' --root '$CRAFT_ROOT' ${CRAFT_DEPLOY_DEST:+--deploy-dest '$CRAFT_DEPLOY_DEST'} --list"
    ```
 
-4. **Run it.** Packaging all apps takes many minutes, so launch it **detached** and poll — do not hold
-   the ssh connection open for the whole build:
+4. **Run it.** Packaging all apps takes many minutes, so launch it **detached** and wait on its pid — do
+   not hold the ssh connection open for the whole build:
    ```
    ssh "$TARGET" "cd '$CRAFT_ROOT' && nohup bash craft-all.sh --root '$CRAFT_ROOT' --arch '${CRAFT_ARCH:-aarch64}' ${CRAFT_DEPLOY_DEST:+--deploy-dest '$CRAFT_DEPLOY_DEST'} > craft-all.console.log 2>&1 & echo pid=\$!"
    ```
-   Then poll `pgrep -f craft-all.sh` on the host until it is gone (a background waiter is ideal), and
-   report `$CRAFT_ROOT/craft-all.report.txt` — per-app version, commit drift, build rc, the `.dmg`, and
+   Then wait for **that pid** to end (a background waiter is ideal), and read the report's last line:
+   ```
+   ssh "$TARGET" "while kill -0 <pid> 2>/dev/null; do sleep 30; done; tail -1 '$CRAFT_ROOT/craft-all.report.txt'"
+   ```
+   A finished run ends the report with `craft-all exit rc=<n> failed=<count>` (`failed` = apps whose
+   packaging returned non-zero). **No exit line means the run was killed, not that it finished** — say
+   so rather than reporting a partial summary as the result. If you no longer have the pid (a new
+   session), it is in `$CRAFT_ROOT/craft-all.pid` while the run is alive; the file is removed when it ends.
+   **Never wait with `pgrep -f craft-all.sh`**: it matches any command line that mentions the name,
+   including the waiting command's own.
+
+   Report `$CRAFT_ROOT/craft-all.report.txt` — per-app version, commit drift, build rc, the `.dmg`, and
    the deploy status. When `CRAFT_DEPLOY_DEST` is set, each rc=0 app is **published there automatically**
    (`.dmg` + `-cli-*.zip`, rsync-over-ssh from the build host, old versions kept); pass `--no-deploy` to
    build without publishing, or `--deploy-dest` to override. One app (`--only <app>`), skip pulling

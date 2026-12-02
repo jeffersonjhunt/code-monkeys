@@ -235,3 +235,60 @@ def test_list_unpinned_craft_fonts_consumer_uses_default_tip(tree):
     assert r.returncode == 0, r.stderr
     build = r.stdout.split("would build")[1]
     assert "apptwo  (craft-fonts: default-branch tip)" in build
+
+
+# --- waiting on a run: pid file + exit line (v1.2.1) -------------------------------------
+
+
+def make_runnable_app(root: Path, name: str, rc: int) -> None:
+    """An app whose package.sh records the pid file it saw while running, then exits rc."""
+    make_app(root, name, "1.0.0")
+    (root / name / "packaging" / "macos" / "package.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        'cat "$(dirname "$0")/../../../craft-all.pid" > "$(dirname "$0")/../../saw-pid" 2>/dev/null\n'
+        f"exit {rc}\n"
+    )
+
+
+def real_run(root: Path):
+    return run("--root", str(root), "--no-pull", "--no-deploy")
+
+
+def test_run_writes_pid_file_while_running_and_removes_it_after(tmp_path):
+    root = tmp_path / "Craft"; root.mkdir()
+    make_runnable_app(root, "appone", 0)
+    r = real_run(root)
+    assert r.returncode == 0, r.stderr
+    saw = (root / "appone" / "saw-pid").read_text().strip()
+    assert saw.isdigit() and int(saw) > 1          # the pid file existed, with a pid, mid-run
+    assert not (root / "craft-all.pid").exists()   # and is gone once the run ends
+
+
+def test_report_ends_with_an_exit_line_counting_failed_apps(tmp_path):
+    root = tmp_path / "Craft"; root.mkdir()
+    make_runnable_app(root, "appone", 0)
+    make_runnable_app(root, "apptwo", 7)
+    r = real_run(root)
+    last = (root / "craft-all.report.txt").read_text().strip().splitlines()[-1]
+    assert last.startswith("craft-all exit rc=0 failed=1"), last
+    assert "apptwo" in r.stdout and "rc=7" in r.stdout
+
+
+def test_exit_line_reports_zero_failed_when_everything_built(tmp_path):
+    root = tmp_path / "Craft"; root.mkdir()
+    make_runnable_app(root, "appone", 0)
+    real_run(root)
+    last = (root / "craft-all.report.txt").read_text().strip().splitlines()[-1]
+    assert last.startswith("craft-all exit rc=0 failed=0"), last
+
+
+def test_list_writes_no_pid_file(tree):
+    run("--root", str(tree), "--list")
+    assert not (tree / "craft-all.pid").exists()
+
+
+def test_skill_does_not_tell_agents_to_wait_with_pgrep():
+    """The instruction this release removed must not creep back as the way to wait."""
+    skill = (ROOT / "craft-build" / "SKILL.md").read_text()
+    assert "kill -0" in skill and "craft-all exit rc=" in skill
+    assert "poll `pgrep" not in skill
