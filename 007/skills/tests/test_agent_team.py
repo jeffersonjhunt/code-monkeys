@@ -385,3 +385,20 @@ def test_agents_uninstall_local():
         # Files gone
         kiro_dir = Path(d) / ".kiro" / "agents"
         assert not (kiro_dir / "team-lead.json").exists()
+
+
+# --- v1.2.0: the coordinator reference ships and is wired in ---
+
+def test_coordinator_reference_exists_and_is_linked():
+    skill_dir = Path(__file__).resolve().parent.parent / "agent-team"
+    assert "references/coordinator.md" in (skill_dir / "SKILL.md").read_text()
+    text = (skill_dir / "references" / "coordinator.md").read_text()
+    for phrase in ("Stop conditions", "claims", "permission laundering", "one gate on a host"):
+        assert phrase in text, phrase
+
+
+def test_developer_prompt_carries_stop_conditions_and_the_class_flag():
+    prompt = (Path(__file__).resolve().parent.parent / "agent-team" / "references" / "prompts"
+              / "developer.md").read_text()
+    assert "## Stop Conditions" in prompt
+    assert "--class" in prompt
