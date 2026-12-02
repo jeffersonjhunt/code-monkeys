@@ -68,11 +68,15 @@ def cmd_init(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    # A tier with no verify phase cannot carry work that needs verifying.
-    if "verify" not in base and klass != "content":
+    # A tier that has no verify phase BY DESIGN (trivial) cannot carry work that needs verifying.
+    # A project that removed verify from a tier that normally has it (`phases.verify: skip`) made
+    # that call on purpose; refusing its ordinary `--tier standard --class behaviour` would only
+    # push it to mislabel the work.
+    by_design = "verify" not in cfg.DEFAULT_TIERS.get(args.tier, base)
+    if "verify" not in base and by_design and klass != "content":
         print(
-            f"lifecycle: tier {args.tier!r} has no verify phase here, so it cannot carry class "
-            f"{klass!r}. Use --tier undeployed or standard.",
+            f"lifecycle: tier {args.tier!r} has no verify phase, so it cannot carry class "
+            f"{klass!r}. Use a tier that verifies (undeployed, standard or campaign).",
             file=sys.stderr,
         )
         return 1
@@ -281,14 +285,20 @@ def cmd_summary(args: argparse.Namespace) -> int:
         # Name the NEXT thing, not just the set. "release" outstanding after a clean observe is a
         # decision waiting on a person; "deploy" outstanding means nothing has been proven yet.
         nxt = remaining[0]
-        observed = "deploy" in required and "observe" in required
         if nxt == "release":
             # Only claim what this lifecycle actually did: `undeployed` work and a change riding a
-            # release train reach `release` without ever being deployed.
-            done_so_far = (
-                "Deployed and observed." if observed
-                else "Not deployed by this lifecycle (nothing to deploy, or a later release carries it)."
-            )
+            # release train reach `release` without ever being deployed, and overrides can require
+            # one of deploy/observe without the other.
+            deployed, observed = "deploy" in required, "observe" in required
+            if deployed and observed:
+                done_so_far = "Deployed and observed."
+            elif deployed:
+                done_so_far = "Deployed, but this lifecycle does not observe it."
+            elif observed:
+                done_so_far = "Observed, but this lifecycle did not deploy it."
+            else:
+                done_so_far = ("Not deployed by this lifecycle (nothing to deploy, or a later "
+                               "release carries it).")
             print(done_so_far + " The merge is the remaining step"
                   + (" — the host makes that call." if host_merges else "."))
         elif nxt in ("deploy", "observe"):

@@ -490,6 +490,7 @@ def test_trivial_cannot_carry_a_class_that_needs_verification():
             r = init_class(state, klass, tier="trivial")
             assert r.returncode == 1, klass
             assert "no verify phase" in r.stderr
+            assert "undeployed, standard or campaign" in r.stderr  # names tiers that would work
         assert init_class(state, "content", tier="trivial", class_why="").returncode == 0
 
 
@@ -729,3 +730,48 @@ def test_explicit_required_phase_wins_over_train_and_the_conflict_is_reported():
         assert "observe" not in out["required_phases"]   # train still applies where unopposed
         assert any("phases.deploy" in p for p in out["config"]["override_problems"])
         assert "phases.deploy" in r.stderr
+
+
+# --- v1.3.0 review round 2 fixes ------------------------------------------------------
+
+
+def run_to_release(state, cwd):
+    """Advance every required phase except the last (release); return summary stdout."""
+    required = json.loads(Path(state).read_text())["required_phases"]
+    for p in required[:-1]:
+        ev = "negative test fails without the fix" if p == "verify" else "did the thing"
+        assert advance(state, p, ev, cwd=cwd).returncode == 0, p
+    return run(LIFECYCLE, "--state", state, "summary", cwd=cwd).stdout
+
+
+def test_summary_names_exactly_what_was_deployed_and_observed():
+    """G1: one of deploy/observe can be required without the other."""
+    cases = {
+        "": "Deployed and observed.",
+        "release.model: train\nphases.deploy: required\n": "Deployed, but this lifecycle does not observe it.",
+        "phases.deploy: skip\n": "Observed, but this lifecycle did not deploy it.",
+        "release.model: train\n": "Not deployed by this lifecycle",
+    }
+    for block, expected in cases.items():
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "CLAUDE.md").write_text(f"<!-- sdlc:begin -->\n{block}<!-- sdlc:end -->\n")
+            state = str(root / "s.json")
+            assert init_class(state, "behaviour", cwd=root).returncode == 0
+            out = run_to_release(state, root)
+            assert expected in out, (block, out)
+            others = [v for v in cases.values() if v != expected]
+            assert not any(o in out for o in others), (block, out)
+
+
+def test_project_that_skips_verify_can_still_init_ordinary_work():
+    """G2: the no-verify refusal is for tiers without verify by design, not by project override."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "CLAUDE.md").write_text("<!-- sdlc:begin -->\nphases.verify: skip\n<!-- sdlc:end -->\n")
+        state = str(root / "s.json")
+        out = json.loads(init_class(state, "behaviour", cwd=root, class_why="").stdout)
+        assert "verify" not in out["required_phases"]
+        assert init_class(state, "release", cwd=root).returncode == 0  # still has deploy + observe
+        # trivial is without verify by design: still refused
+        assert init_class(state, "behaviour", tier="trivial", cwd=root).returncode == 1

@@ -84,7 +84,7 @@ run the suite that boots it, land.
 `--class` defaults to `behaviour` for any tier with a verify phase and `content` otherwise. Three
 refusals keep the dial honest:
 
-- A tier with no verify phase (`trivial`) carries only `content`.
+- A tier with no verify phase by design (`trivial`) carries only `content`.
 - Declaring `content` or `release` on a tier that verifies switches off the guard gate, so it needs
   `--class-why "..."` — the same justification the tier needs. It is shown by `status` and `summary`.
 - `release` needs a tier that requires `deploy` and `observe`.
