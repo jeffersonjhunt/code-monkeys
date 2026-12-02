@@ -4,7 +4,7 @@ description: Adversarial code review with structured findings and a review loop.
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # review-adversarial
@@ -18,12 +18,28 @@ the review; the scripts manage findings state and loop convergence.
 - User wants iterative review passes until issues are resolved
 - User asks you to "poke holes" or "find what's wrong"
 
+## How much review — decide this first
+
+Review effort follows the blast radius of the change, not a fixed recipe.
+
+| The change is | Review |
+|---|---|
+| Content only — doc text, a comment, demo or sample data | **None.** Read your own diff and move on |
+| Behaviour code | **One round**, by a fresh read-only reviewer, after the builder's tests pass and before the merge |
+| A fix made in response to a finding | A second round **only if** the fix itself drew real findings |
+| A plan for large or permanent work (an interface freeze, a migration, a release procedure) | Review the **plan** before any code — it is far cheaper to find a missing mechanism there |
+| Docs that are about to become the authority (an interface reference before a freeze) | A thorough round **against the code**: every number, offset, error code and version |
+
+One round is the default; `--max-rounds` defaults to 2 so the fixes can be checked once. A review
+that keeps producing findings descended from its own fixes is circling — `loop.py summary` counts
+them (see *Lineage*) so you can stop and take what is left to the user.
+
 ## Review Loop Protocol
 
 ```
 1. Initialize:  python scripts/loop.py init [--max-rounds N] [--state PATH]
 2. You review the target artifact using an adversarial perspective
-3. Record:      python scripts/review.py --state .review-state.json < findings.json
+3. Record:      python scripts/review.py --state .review-state.json [--normalize] < findings.json
 4. Present findings to the user                       <-- TRIAGE GATE, see below
 5. User dispositions each one: fix / dispute / accept  <-- do NOT skip or infer
 6. Respond:     python scripts/respond.py --state .review-state.json --resolve <id>=<disposition> ...
@@ -105,6 +121,19 @@ Each finding is a JSON object with fields:
 - `description` — what's wrong
 - `suggestion` — how to fix it
 
+Optional, and worth asking every reviewer for — they turn the user's triage into one line each:
+- `realism` — `real` (bites in normal use), `guard` (worth a check, unlikely to bite), `contrived`
+  (needs an input nobody produces). Keep contrived few; a padded review buries the real ones.
+- `lineage` — `new`, or `revision-of:<id>` when the finding exists because of an earlier fix.
+- `verdict` — free text: fix now or document, and how big the fix is.
+
+**Reviewers do not write our vocabulary.** Subagents report `high`/`medium`/`low`/`info` and
+categories like `bug` or `style`. `--normalize` maps those onto the schema and lists each value it
+changed in its output; anything it does not recognise still fails, so nothing is guessed.
+
+**One findings file per round.** Recording replaces the round's findings — it does not append — so
+a second file for the same round silently discards the first. Merge them before recording.
+
 ### respond.py — Record Resolutions
 
 ```bash
@@ -143,9 +172,47 @@ Promoted findings are marked `promoted: true` in the state file, so re-running
 is idempotent. Each finding becomes one markdown file in
 `docs/reviews/{kind}s/{date}-{slug}.md` with full schema (see `docs-issues` skill).
 
+## Lineage: noticing a review that is circling
+
+Tag each finding `new` or `revision-of:<id>`. `loop.py summary` reports `by_lineage` and
+`lineage_by_round`, and adds a `warning` when the findings after round 1 are mostly descendants of
+earlier fixes. That is the point to stop fixing and ask the user whether the remaining ones are
+worth it — each fix in such a chain looks reasonable on its own.
+
+## Briefing a separate reviewer
+
+A reviewer you delegate to knows only what the brief says. Use
+[`assets/templates/reviewer-brief.md`](assets/templates/reviewer-brief.md); the parts that matter:
+
+- **Read only.** It edits nothing, commits nothing, runs no gates.
+- **What the change does**, in a few bullets, and the exact diff command.
+- **The specific seams to attack** — concurrency, edge values, state shared across modules, what a
+  later version could break, what a downstream consumer relies on. Not "find bugs".
+- **Check against the code, not the design docs.** Design notes drift, and a reviewer that checks
+  the notes reports things that are not true of the code. The one exception is a frozen interface
+  whose reference is the authority: there the document is right and the code is the bug.
+- **Confirm or refute** anything the builder reported as a bug, with a fix-or-document verdict.
+- **Findings as JSON** in the schema above, plus one line per finding in the reply.
+
+The reviewer's findings are still proposals: they come back through the triage gate above.
+
+## Presenting findings
+
+One table, most severe first, so each row can be answered with a word:
+
+| # | Kind | Finding | Recommendation |
+|---|---|---|---|
+| F1 | major · real | carry leaks between the two additions; trap misses every 256th byte | fix, ~3 lines |
+| F2 | minor · contrived | overflow at 2^31 entries | accept |
+
+End with exactly what the user can say ("say 'as recommended' and I'll fix F1 and record F2 as
+accepted"). If a recommendation is not a single option, "as recommended" does not answer it — ask.
+
 ## Adversarial Perspectives
 
-Cycle through these when reviewing (use the prompt template in `assets/templates/review-prompt.md`):
+Pick the one or two that fit the change — this is a menu, not a cycle. The pedantic pass is for
+when the user asks for it; style findings on a behaviour change bury the ones that matter. (Prompt
+template: `assets/templates/review-prompt.md`.)
 
 | Perspective | Focus |
 |---|---|
@@ -159,10 +226,11 @@ Cycle through these when reviewing (use the prompt template in `assets/templates
 
 When performing an adversarial review:
 
+0. **Decide whether a review is warranted at all** (*How much review*, above)
 1. **Initialize** the loop state with `loop.py init`
-2. **Read** the target artifact thoroughly
-3. **Adopt** one or more adversarial perspectives from the table above
-4. **Generate** findings as structured JSON (use the schema above)
+2. **Read** the target artifact thoroughly — the code itself, not a description of it
+3. **Adopt** the one or two adversarial perspectives that fit the change
+4. **Generate** findings as structured JSON (use the schema above), each tagged with its realism
 5. **Record** findings with `review.py`
 6. **Present** findings to the user in a readable format (table or list)
 7. **STOP and wait** for a disposition on each (fix, dispute, or accept). Writing a fix for an

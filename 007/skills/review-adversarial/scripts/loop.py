@@ -111,17 +111,38 @@ def cmd_summary(args):
         "total_findings": state["total_findings"],
         "by_disposition": {"fixed": 0, "disputed": 0, "accepted": 0, "unresolved": 0},
         "by_severity": {},
+        "by_realism": {},
+        "by_lineage": {"new": 0, "revision": 0, "untagged": 0},
+        "lineage_by_round": {},
         "findings": []
     }
 
-    for rdata in state["rounds"].values():
+    for rkey, rdata in state["rounds"].items():
         responses = rdata.get("responses", {})
+        per_round = {"new": 0, "revision": 0, "untagged": 0}
         for f in rdata.get("findings", []):
             disposition = responses.get(f["id"], {}).get("disposition", "unresolved")
             summary["by_disposition"][disposition] = summary["by_disposition"].get(disposition, 0) + 1
             sev = f["severity"]
             summary["by_severity"][sev] = summary["by_severity"].get(sev, 0) + 1
-            summary["findings"].append({**f, "disposition": disposition})
+            realism = f.get("realism", "untagged")
+            summary["by_realism"][realism] = summary["by_realism"].get(realism, 0) + 1
+            lineage = f.get("lineage")
+            kind = "untagged" if lineage is None else ("new" if lineage == "new" else "revision")
+            per_round[kind] += 1
+            summary["by_lineage"][kind] += 1
+            summary["findings"].append({**f, "disposition": disposition, "round": rkey})
+        summary["lineage_by_round"][rkey] = per_round
+
+    # Findings that descend from an earlier fix are the signature of a circular review: each fix
+    # creates the next finding. Say so rather than leaving the reader to spot it in the counts.
+    later = [r for k, r in summary["lineage_by_round"].items() if k != "round_1"]
+    revisions_later = sum(r["revision"] for r in later)
+    if revisions_later and revisions_later >= sum(r["new"] for r in later):
+        summary["warning"] = (
+            f"{revisions_later} finding(s) after round 1 descend from earlier fixes — "
+            "the review may be circling; consider stopping and taking the rest to the owner."
+        )
 
     print(json.dumps(summary, indent=2))
 
@@ -131,7 +152,7 @@ def main():
     sub = parser.add_subparsers(dest="command")
 
     p_init = sub.add_parser("init", help="Initialize review state")
-    p_init.add_argument("--max-rounds", type=int, default=3, help="Max review rounds (default: 3)")
+    p_init.add_argument("--max-rounds", type=int, default=2, help="Max review rounds (default: 2 — one review, one check of the fixes)")
     p_init.add_argument("--state", default=".review-state.json", help="State file path")
 
     p_next = sub.add_parser("next", help="Advance to next round")

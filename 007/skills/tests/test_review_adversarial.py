@@ -207,3 +207,132 @@ def test_full_loop_lifecycle(state_file):
     assert summary["by_disposition"]["fixed"] == 1
     assert summary["by_disposition"]["accepted"] == 1
     assert summary["by_disposition"]["unresolved"] == 0
+
+
+# --- v1.2.0: proportion, normalize, optional fields, lineage ---
+
+def finding(fid="F1", **over):
+    f = {
+        "id": fid,
+        "severity": "major",
+        "category": "correctness",
+        "location": "a.py:1",
+        "description": "d",
+        "suggestion": "s",
+    }
+    f.update(over)
+    return f
+
+
+def test_default_max_rounds_is_two(state_file):
+    r = run(LOOP, ["init", "--state", state_file])
+    assert json.loads(r.stdout)["max_rounds"] == 2
+
+
+def test_reviewer_vocabulary_is_refused_without_normalize(state_file):
+    run(LOOP, ["init", "--state", state_file])
+    r = run(REVIEW, ["--state", state_file], json.dumps([finding(severity="high")]))
+    assert r.returncode == 1
+    assert "invalid severity" in r.stderr
+    assert "--normalize" in r.stderr  # the error says what would have helped
+
+
+def test_normalize_maps_and_reports_every_change(state_file):
+    run(LOOP, ["init", "--state", state_file])
+    findings = [
+        finding("F1", severity="High", category="bug"),
+        finding("F2", severity="info", category="style"),
+        finding("F3"),  # already valid: must not be listed as changed
+    ]
+    r = run(REVIEW, ["--state", state_file, "--normalize"], json.dumps(findings))
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["recorded"] == 3
+    assert any("F1 severity: High -> major" == c for c in out["normalized"])
+    assert any("F1 category: bug -> correctness" == c for c in out["normalized"])
+    assert any("F2 severity: info -> nit" == c for c in out["normalized"])
+    assert not any(c.startswith("F3") for c in out["normalized"])
+    stored = json.loads(Path(state_file).read_text())["rounds"]["round_1"]["findings"]
+    assert [f["severity"] for f in stored] == ["major", "nit", "major"]
+
+
+def test_normalize_still_refuses_what_it_does_not_know(state_file):
+    run(LOOP, ["init", "--state", state_file])
+    r = run(REVIEW, ["--state", state_file, "--normalize"], json.dumps([finding(severity="spicy")]))
+    assert r.returncode == 1
+    assert "invalid severity 'spicy'" in r.stderr
+
+
+@pytest.mark.parametrize("field,value", [
+    ("realism", "plausible"),
+    ("lineage", "old"),
+    ("lineage", "revision-of:"),
+])
+def test_optional_fields_are_validated_when_present(state_file, field, value):
+    run(LOOP, ["init", "--state", state_file])
+    r = run(REVIEW, ["--state", state_file], json.dumps([finding(**{field: value})]))
+    assert r.returncode == 1
+    assert f"invalid {field}" in r.stderr
+
+
+def test_optional_fields_accepted(state_file):
+    run(LOOP, ["init", "--state", state_file])
+    f = finding(realism="guard", lineage="revision-of:F7", verdict="document")
+    r = run(REVIEW, ["--state", state_file], json.dumps([f]))
+    assert r.returncode == 0, r.stderr
+
+
+def test_duplicate_ids_in_a_round_are_refused(state_file):
+    run(LOOP, ["init", "--state", state_file])
+    r = run(REVIEW, ["--state", state_file], json.dumps([finding("F1"), finding("F1")]))
+    assert r.returncode == 1
+    assert "duplicate finding ids" in r.stderr
+
+
+def test_non_object_finding_is_a_clean_error(state_file):
+    run(LOOP, ["init", "--state", state_file])
+    r = run(REVIEW, ["--state", state_file], json.dumps(["F1"]))
+    assert r.returncode == 1
+    assert "not a JSON object" in r.stderr
+
+
+def test_rerecording_a_round_replaces_and_keeps_the_total_honest(state_file):
+    run(LOOP, ["init", "--state", state_file])
+    run(REVIEW, ["--state", state_file], json.dumps([finding("F1"), finding("F2")]))
+    r = run(REVIEW, ["--state", state_file], json.dumps([finding("F3")]))
+    out = json.loads(r.stdout)
+    assert out["replaced"] == 2
+    status = json.loads(run(LOOP, ["status", "--state", state_file]).stdout)
+    assert status["total_findings"] == 1
+
+
+def test_summary_counts_realism_and_lineage_and_warns_when_circling(state_file):
+    run(LOOP, ["init", "--state", state_file, "--max-rounds", "3"])
+    run(REVIEW, ["--state", state_file], json.dumps([
+        finding("F1", realism="real", lineage="new"),
+        finding("F2", realism="contrived", lineage="new"),
+    ]))
+    run(RESPOND, ["--state", state_file, "--resolve", "F1=fixed"])
+    run(LOOP, ["next", "--state", state_file])  # F2 unresolved -> round 2
+    run(REVIEW, ["--state", state_file], json.dumps([
+        finding("F3", realism="real", lineage="revision-of:F1"),
+    ]))
+    s = json.loads(run(LOOP, ["summary", "--state", state_file]).stdout)
+    assert s["by_realism"] == {"real": 2, "contrived": 1}
+    assert s["by_lineage"] == {"new": 2, "revision": 1, "untagged": 0}
+    assert s["lineage_by_round"]["round_2"] == {"new": 0, "revision": 1, "untagged": 0}
+    assert "circling" in s["warning"]
+
+
+def test_summary_does_not_warn_on_a_plain_first_round(state_file):
+    run(LOOP, ["init", "--state", state_file])
+    run(REVIEW, ["--state", state_file], SAMPLE_FINDINGS)
+    s = json.loads(run(LOOP, ["summary", "--state", state_file]).stdout)
+    assert "warning" not in s
+    assert s["by_lineage"]["untagged"] == 2
+
+
+def test_reviewer_brief_template_ships_and_says_the_load_bearing_things():
+    brief = (ROOT / "review-adversarial" / "assets" / "templates" / "reviewer-brief.md").read_text()
+    for phrase in ("read-only", "not the design docs", "Confirm or refute", "contrived"):
+        assert phrase in brief
