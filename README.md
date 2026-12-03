@@ -346,6 +346,7 @@ nfs --mount files.example/Software ~/NFS/Software
 nfs --status                                  # config, ticket, mounts; says what is wrong
 nfs --login                                   # fresh ticket (they last 10h) — no prompt with a keytab
 nfs --umount ~/NFS/Software                   # --force for a mount that has stopped responding
+nfs --autorenew on                            # macOS: keep the ticket fresh (login agent, every 4h)
 ```
 
 This repo names no realm or server. Settings are `KEY=VALUE` lines from the environment, then
@@ -365,9 +366,10 @@ password. Make the keytab once on the KDC, keeping the password valid:
 `kadmin.local -q "ktadd -norandkey -k user.keytab <principal>"`. On macOS the mount needs no sudo (a
 user may mount onto a directory they own); on Linux it does. An existing `krb5.conf` that already
 knows the realm is left alone, and a foreign one is never replaced without `--setup --force` (a `.bak`
-is kept). Tickets last 10 hours and nothing renews them yet: a mount whose ticket has lapsed *hangs*
-rather than failing (`nfs --status` flags it `NOT RESPONDING`) until `nfs --login` is run in the terminal
-that mounted it. Tests: `uv run --no-project --with pytest pytest -q tests/test_nfs.py`.
+is kept). Tickets last 10 hours, and a mount whose ticket has lapsed *hangs* rather than failing
+(`nfs --status` flags it `NOT RESPONDING`). On macOS `nfs --autorenew on` prevents that: a LaunchAgent
+re-takes the ticket from the keytab at login and every 4 hours, in the desktop session where the mounts
+live (`off` removes it; it records the script's path, so re-run it if the checkout moves). Tests: `uv run --no-project --with pytest pytest -q tests/test_nfs.py`.
 
 ## Repository Layout
 
@@ -379,7 +381,7 @@ that mounted it. Tests: `uv run --no-project --with pytest pytest -q tests/test_
 │   ├── primate-pull       # THE ECR pull — ensures <image>:latest is local; used by every shim,
 │   │                      #   by vault, and by primate() in zfuncs
 │   ├── aws                # local-first AWS CLI wrapper (falls back to minion container)
-│   ├── nfs                # Kerberos NFSv4 shares: --setup / --mount / --umount / --login / --status
+│   ├── nfs                # Kerberos NFSv4 shares: --setup / --mount / --umount / --login / --status / --autorenew
 │   ├── spark-bench        # runs an eval harness in the spark-bench primate (see 007/skills/spark-bench/)
 │   ├── zoo                # top(1) for primates: list, attach, shell, kill, launch (python3, stdlib only)
 │   └── sops, age, age-keygen  # shims running the tools in the nyckel primate

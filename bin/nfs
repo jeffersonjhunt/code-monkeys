@@ -7,6 +7,7 @@
 #   nfs --umount [--force] TARGET    # unmount (--force for a mount that has stopped responding)
 #   nfs --login                      # get a fresh ticket (keytab, else a password prompt)
 #   nfs --status                     # config, ticket and mounts; exit 1 names what is wrong
+#   nfs --autorenew on|off|status    # macOS: a login agent that re-takes the ticket every 4h (needs a keytab)
 #
 #   nfs --mount files.example/Software ~/NFS/Software
 #
@@ -36,11 +37,17 @@
 # keytab is exit 3. The keytab is made once on the KDC, keeping the existing password valid:
 #   kadmin.local -q "ktadd -norandkey -k user.keytab <principal>"
 #
+# RENEWAL: tickets last 10h, and a krb5 mount that outlives its ticket does not fail — it stops responding and
+# everything that touches it blocks. `nfs --autorenew on` installs a per-user LaunchAgent (macOS) that runs
+# `nfs --login` at login and every 4 hours, in the desktop session, so the mounts made there never lapse. It needs
+# a keytab (an agent cannot answer a password prompt) and points at THIS copy of the script: re-run it if the
+# checkout moves. Linux workstations are not covered (exit 2).
+#
 # SERVER/PATH may also be written SERVER:/abs/path, which is used as-is (no export root applied).
 #
 # Exit: 0 ok · 1 failed / --status found a problem · 2 usage or missing config · 3 no credential
 #
-# Seams (tests): NFS_CONF, NFS_VAULT_DIR, NFS_KRB5_CONF, NFS_OS, NFS_SUDO, NFS_IN_CONTAINER.
+# Seams (tests): NFS_CONF, NFS_VAULT_DIR, NFS_KRB5_CONF, NFS_OS, NFS_SUDO, NFS_IN_CONTAINER, NFS_AGENT_DIR.
 #
 
 set -uo pipefail
@@ -413,6 +420,67 @@ do_setup() {
   write_krb5 $force || return 1
   login || return $?
   say "setup: done — mount with '$ME --mount SERVER/PATH TARGET'"
+  [ "$OS" != Darwin ] || [ -z "$(keytab)" ] || { [ -e "$(agent_plist)" ] && agent_loaded; } \
+    || say "       tickets lapse after 10h: '$ME --autorenew on' keeps them (and the mounts) alive"
+}
+
+# ------------------------------------------------------------- autorenew ---
+
+AGENT_LABEL="code-monkeys.nfs-renew"
+AGENT_EVERY=14400     # 4h: two tries inside a 10h ticket, so one missed run (asleep) is not a lapse
+agent_plist() { printf '%s/%s.plist' "${NFS_AGENT_DIR:-$HOME/Library/LaunchAgents}" "$AGENT_LABEL"; }
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+agent_text() {
+  local script log
+  script="$(cd "$(dirname "$_self")" && pwd -P)/$(basename "$_self")"
+  log="$HOME/Library/Logs/nfs-renew.log"
+  say '<?xml version="1.0" encoding="UTF-8"?>'
+  say '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+  say '<plist version="1.0">'
+  say '<dict>'
+  say "    <key>Label</key><string>$AGENT_LABEL</string>"
+  say '    <key>ProgramArguments</key>'
+  say "    <array><string>/bin/bash</string><string>$(xml "$script")</string><string>--login</string></array>"
+  say '    <key>RunAtLoad</key><true/>'
+  say "    <key>StartInterval</key><integer>$AGENT_EVERY</integer>"
+  say "    <key>StandardOutPath</key><string>$(xml "$log")</string>"
+  say "    <key>StandardErrorPath</key><string>$(xml "$log")</string>"
+  say '</dict>'
+  say '</plist>'
+}
+
+agent_loaded() { launchctl print "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1; }
+
+do_autorenew() {
+  [ "$#" = 1 ] || die 2 "usage: $ME --autorenew on|off|status"
+  local plist dom; plist=$(agent_plist); dom="gui/$(id -u)"
+  case "$1" in on|off|status) : ;; *) die 2 "usage: $ME --autorenew on|off|status" ;; esac
+  refuse_container
+  [ "$OS" = Darwin ] || die 2 "--autorenew is macOS only (a LaunchAgent); nothing renews tickets on $OS yet"
+  case "$1" in
+    status)
+      if [ -e "$plist" ] && agent_loaded; then say "autorenew: on (every $((AGENT_EVERY / 3600))h; $plist)"; return 0; fi
+      if [ -e "$plist" ]; then say "autorenew: installed but NOT loaded — '$ME --autorenew on' to load it"; return 1; fi
+      say "autorenew: off"; return 1 ;;
+    off)
+      launchctl bootout "$dom/$AGENT_LABEL" >/dev/null 2>&1 || true
+      rm -f "$plist"
+      say "autorenew: off" ;;
+    on)
+      need_config
+      [ -n "$(keytab)" ] || die 3 "--autorenew needs a keytab (an agent cannot answer a password prompt) — see '$ME --help'"
+      mkdir -p "$(dirname "$plist")" "$HOME/Library/Logs" || die 1 "cannot create $(dirname "$plist")"
+      agent_text > "$plist" || die 1 "cannot write $plist"
+      chmod 644 "$plist"
+      launchctl bootout "$dom/$AGENT_LABEL" >/dev/null 2>&1 || true      # reload, so a re-run picks up a moved script
+      local out
+      out=$(launchctl bootstrap "$dom" "$plist" 2>&1) || {
+        err "launchctl could not load $plist into $dom:"; printf '%s\n' "$out" | sed 's/^/  /' >&2
+        err "  (the agent lives in the desktop session: this needs that user logged in at the Mac's screen)"
+        return 1; }
+      say "autorenew: on — '$ME --login' at login and every $((AGENT_EVERY / 3600))h (log: $HOME/Library/Logs/nfs-renew.log)" ;;
+  esac
 }
 
 # ---------------------------------------------------------------- status ---
@@ -446,6 +514,10 @@ do_status() {
   fi
   m=$(nfs_mounts)
   if [ -n "$m" ]; then say "mounts:"; printf '%s\n' "$m" | sed 's/^/           /'; else say "mounts:    none"; fi
+  if [ "$OS" = Darwin ]; then
+    if [ -e "$(agent_plist)" ] && agent_loaded; then say "autorenew: on"
+    else say "autorenew: off — tickets lapse after 10h; '$ME --autorenew on' keeps them fresh"; fi
+  fi
   # macOS knows when a mount has stopped answering — which is what a krb5 mount does once the ticket it was
   # made with lapses: access does not fail, it blocks. Nothing here touches the mount to find out.
   if [ "$OS" = Darwin ]; then
@@ -470,6 +542,7 @@ case "$cmd" in
   --umount|--unmount) do_umount "$@" ;;
   --login)            [ "$#" = 0 ] || die 2 "usage: $ME --login"; need_config; login ;;
   --status)           [ "$#" = 0 ] || die 2 "usage: $ME --status"; do_status ;;
+  --autorenew)        do_autorenew "$@" ;;
   -h|--help)          usage ;;
   *)                  err "unknown command: $cmd"; usage >&2; exit 2 ;;
 esac

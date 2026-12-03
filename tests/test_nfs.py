@@ -44,6 +44,16 @@ printf 'umount %s sudo=%s\n' "$*" "${VIA_SUDO:-0}" >> "$STUB/calls"
 [ -e "$STUB/umount-busy" ] && { echo "umount: Resource busy" >&2; exit 1; }
 : > "$STUB/mounts"
 ''',
+    # launchctl: `print` succeeds only while $STUB/loaded exists; bootstrap/bootout set/clear it
+    "launchctl": r'''#!/bin/sh
+case "$1" in
+  print) [ -e "$STUB/loaded" ]; exit $? ;;
+  bootstrap) printf 'launchctl %s\n' "$*" >> "$STUB/calls"
+             [ -e "$STUB/bootstrap-fail" ] && { echo "Bootstrap failed: 125: Domain does not support specified action" >&2; exit 125; }
+             : > "$STUB/loaded" ;;
+  bootout) printf 'launchctl %s\n' "$*" >> "$STUB/calls"; [ -e "$STUB/loaded" ] || exit 3; rm -f "$STUB/loaded" ;;
+esac
+''',
     "sudo": r'''#!/bin/sh
 printf 'sudo %s\n' "$*" >> "$STUB/calls"
 VIA_SUDO=1 exec "$@"
@@ -61,7 +71,8 @@ def env(tmp_path):
     e = {k: v for k, v in os.environ.items() if not k.startswith("NFS_")}
     e.update(PATH=f"{b}:{os.environ['PATH']}", STUB=str(tmp_path), HOME=str(home), USER="alice",
              NFS_VAULT_DIR=str(vault), NFS_KRB5_CONF=str(tmp_path / "etc" / "krb5.conf"),
-             NFS_OS="Darwin", NFS_IN_CONTAINER="0", TMPDIR=str(tmp_path))
+             NFS_OS="Darwin", NFS_IN_CONTAINER="0", TMPDIR=str(tmp_path),
+             NFS_AGENT_DIR=str(tmp_path / "agents"))
     (tmp_path / "etc").mkdir()
     return tmp_path, home, vault, e
 
@@ -519,3 +530,53 @@ def test_umount_force_passes_f(env):
     run(["--mount", "files.example/Software", str(target)], e)
     rc, out = run(["--umount", "--force", str(target)], e)
     assert rc == 0 and f"umount -f {target} " in calls(t), (out, calls(t))
+
+
+# ------------------------------------------------------------- autorenew ---
+
+def test_autorenew_on_installs_and_loads_an_agent_that_runs_login(env):
+    import plistlib
+    t, home, vault, e = env
+    ready(t, vault)
+    rc, out = run(["--autorenew", "status"], e)
+    assert rc == 1 and "autorenew: off" in out, out
+    rc, out = run(["--autorenew", "on"], e)
+    assert rc == 0, out
+    plist = t / "agents" / "code-monkeys.nfs-renew.plist"
+    d = plistlib.loads(plist.read_bytes())                         # it is a real, parseable plist
+    assert d["ProgramArguments"] == ["/bin/bash", str(NFS.resolve()), "--login"]
+    assert d["RunAtLoad"] is True and 0 < d["StartInterval"] <= 5 * 3600     # at least two tries per 10h ticket
+    assert f"launchctl bootstrap gui/{os.getuid()} {plist}" in calls(t)
+    assert run(["--autorenew", "status"], e)[0] == 0
+    assert "autorenew: on" in run(["--status"], e)[1]
+    rc, out = run(["--autorenew", "on"], e)                        # a re-run reloads: bootout, then bootstrap
+    c = calls(t)
+    assert rc == 0 and c.count("launchctl bootstrap") == 2 and "launchctl bootout" in c, c
+    rc, out = run(["--autorenew", "off"], e)
+    assert rc == 0 and not plist.exists() and not (t / "loaded").exists(), out
+    assert "autorenew: off" in run(["--status"], e)[1]
+
+
+def test_autorenew_refusals(env):
+    t, home, vault, e = env
+    ready(t, vault, keytab=False)
+    rc, out = run(["--autorenew", "on"], e)
+    assert rc == 3 and "needs a keytab" in out, out                # an agent cannot answer a password prompt
+    (vault / "user.keytab").write_bytes(b"\x05\x02")
+    rc, out = run(["--autorenew", "on"], dict(e, NFS_OS="Linux"))
+    assert rc == 2 and "macOS only" in out, out
+    rc, out = run(["--autorenew", "on"], dict(e, NFS_IN_CONTAINER="1"))
+    assert rc == 1 and "container" in out, out
+    assert not (t / "agents").exists() and "launchctl" not in calls(t)
+    for args in (["--autorenew"], ["--autorenew", "maybe"], ["--autorenew", "on", "x"]):
+        assert run(args, e)[0] == 2, args
+
+
+def test_autorenew_reports_a_load_failure_and_installed_but_not_loaded(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    (t / "bootstrap-fail").write_text("")
+    rc, out = run(["--autorenew", "on"], e)
+    assert rc == 1 and "could not load" in out and "Bootstrap failed" in out, out
+    rc, out = run(["--autorenew", "status"], e)
+    assert rc == 1 and "NOT loaded" in out, out
