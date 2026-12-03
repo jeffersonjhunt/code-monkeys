@@ -10,7 +10,6 @@ flist+=(code-mac)
 flist+=(code-linux)
 flist+=(code-win)
 flist+=(which-os)
-flist+=(tree)
 flist+=(pmd)
 flist+=(tad)
 flist+=(clamscan)
@@ -769,25 +768,6 @@ function code-here () {
   elif [[ "${os}" = "MacOS" ]]; then
     code-mac $@
     return
-  fi
-}
-
-function tree () {
-  local os=$(which-os)
-  if [[ "${os}" != "MacOS" ]]; then
-    /usr/bin/tree $@
-    return
-  fi
-  if [[ -n $* ]]; then
-    if [[ $1 == /* ]]; then
-      _TARGET=$1
-    else
-      _TARGET=$(pwd)/$1
-    fi
-    docker run --rm -e _TARGET=${_TARGET} -v ${_TARGET}:/tmp minion bash -c 'echo ${_TARGET}; cd /tmp; tree | tail -n +2 '
-  else
-    local _TARGET=$(pwd)
-    docker run --rm -e _TARGET=${_TARGET} -v $(pwd):/tmp minion bash -c 'echo ${_TARGET}; cd /tmp; tree | tail -n +2 '
   fi
 }
 

@@ -48,7 +48,7 @@ The shell config is layered:
 1. **`zshrc.template`** — installed as `~/.zshrc` inside containers; sources `~/.zbase`, fixes ownership of mounted directories, activates the image's conda environment if present
 2. **`zbase`** — main config: oh-my-zsh setup, plugins, PATH, editor, history settings
 3. **`zaliases`** — aliases (`dps`, `dpi`, `probe`, `nvtop` (GPU monitor via the cuda-base primate), `ocd`, `git.all`, etc.)
-4. **`zfuncs`** — functions: `primate()`, `primate-session()`, `primate-session-list()`, `primate-session-resume()`, `primate-session-kill()`, `primate-upgrade()`, `which-os()`, `code-here()`, `tree()`, `clamscan()`, `tad()`, `watch()`
+4. **`zfuncs`** — functions: `primate()`, `primate-session()`, `primate-session-list()`, `primate-session-resume()`, `primate-session-kill()`, `primate-upgrade()`, `which-os()`, `code-here()`, `clamscan()`, `tad()`, `watch()`
 
 ## Primates
 
@@ -382,6 +382,7 @@ live (`off` removes it; it records the script's path, so re-run it if the checko
 │   │                      #   by vault, and by primate() in zfuncs
 │   ├── aws                # local-first AWS CLI wrapper (falls back to minion container)
 │   ├── nfs                # Kerberos NFSv4 shares: --setup / --mount / --umount / --login / --status / --autorenew
+│   ├── tree               # tree(1) in pure zsh for the Macs (defers to /usr/bin/tree where one exists)
 │   ├── spark-bench        # runs an eval harness in the spark-bench primate (see 007/skills/spark-bench/)
 │   ├── zoo                # top(1) for primates: list, attach, shell, kill, launch (python3, stdlib only)
 │   └── sops, age, age-keygen  # shims running the tools in the nyckel primate
