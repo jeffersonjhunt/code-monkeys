@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+#
+# nfs — set up and mount the fleet's Kerberos-only NFSv4 shares from a workstation.
+#
+#   nfs --setup                      # write krb5.conf (one sudo prompt), get the first ticket
+#   nfs --mount SERVER/PATH TARGET   # ensure a ticket, mkdir TARGET, mount vers=4,sec=krb5
+#   nfs --umount TARGET              # unmount
+#   nfs --login                      # get a fresh ticket (keytab, else a password prompt)
+#   nfs --status                     # config, ticket and mounts; exit 1 names what is wrong
+#
+#   nfs --mount files.example/Software ~/NFS/Software
+#
+# WHY: the fleet's file server exports NFSv4 with sec=krb5 ONLY (no v3, no rpcbind, no AUTH_SYS).
+# A workstation needs three things before a mount works, and each failed silently in its own way:
+# a krb5.conf naming the realm's KDC (DNS lookup is off), a ticket for the user, and a mount that
+# asks for vers=4 + sec=krb5 explicitly (Finder's nfs:// and `showmount` both speak v3 and time out).
+# This is the one place those three live.
+#
+# This repo is PUBLIC and names no realm, KDC or server. Settings come from, first match wins:
+#   1. the environment (NFS_REALM, NFS_KDC, ...)
+#   2. ${NFS_CONF:-~/.config/code-monkeys/nfs.conf}     per-machine; --setup writes it when asked
+#   3. <repo>/nfs/nfs.conf                               the `nfs` vault item (`vault unlock nfs`)
+# as KEY=VALUE lines (the file is parsed, never sourced):
+#   NFS_REALM=EXAMPLE                 the Kerberos realm                      (required)
+#   NFS_KDC=kdc.example               its KDC host                            (required)
+#   NFS_DOMAIN=example                DNS domain mapped to the realm          (optional)
+#   NFS_PRINCIPAL=user@EXAMPLE        default: <login user>@<realm>
+#   NFS_EXPORT_ROOT=/data             prefix that turns SERVER/PATH into SERVER:/data/PATH
+#   NFS_EXPORT_ROOT[files.example]=/x the same, for one server (beats the plain one)
+#   NFS_MOUNT_OPTS=vers=4,sec=krb5    mount options
+#
+# THE CREDENTIAL is a keytab, never a stored password: first of $NFS_KEYTAB,
+# ~/.config/code-monkeys/nfs.keytab, <repo>/nfs/user.keytab (the vault item). With one, tickets are
+# taken with no prompt; with none, kinit asks for the principal's Kerberos password on the terminal
+# (that is the KDC's password for the principal — not the login password). No terminal and no
+# keytab is exit 3. The keytab is made once on the KDC, keeping the existing password valid:
+#   kadmin.local -q "ktadd -norandkey -k user.keytab <principal>"
+#
+# SERVER/PATH may also be written SERVER:/abs/path, which is used as-is (no export root applied).
+#
+# Exit: 0 ok · 1 failed / --status found a problem · 2 usage or missing config · 3 no credential
+#
+# Seams (tests): NFS_CONF, NFS_VAULT_DIR, NFS_KRB5_CONF, NFS_OS, NFS_SUDO, NFS_IN_CONTAINER.
+#
+
+set -uo pipefail
+
+ME="nfs"
+MARK="# managed by code-monkeys: nfs --setup"
+
+# the vault item sits in ../nfs beside this script's REAL path (bin/ is symlinked into ~/.local/bin)
+_self="$0"
+while [ -L "$_self" ]; do
+  _l="$(readlink "$_self")"; case "$_l" in /*) _self="$_l" ;; *) _self="$(dirname "$_self")/$_l" ;; esac
+done
+REPO="$(cd "$(dirname "$_self")/.." && pwd)"
+
+CONF="${NFS_CONF:-$HOME/.config/code-monkeys/nfs.conf}"
+VAULT_DIR="${NFS_VAULT_DIR:-$REPO/nfs}"
+KRB5_CONF="${NFS_KRB5_CONF:-/etc/krb5.conf}"
+OS="${NFS_OS:-$(uname -s)}"
+SUDO="${NFS_SUDO-sudo}"
+
+say()  { printf '%s\n' "$*"; }
+err()  { printf '%s: %s\n' "$ME" "$*" >&2; }
+die()  { local rc=$1; shift; err "$*"; exit "$rc"; }
+
+usage() { awk 'NR < 2 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$_self"; }
+
+# ---------------------------------------------------------------- config ---
+
+# _file_get FILE KEY -> the last KEY=VALUE in FILE (KEY matched literally, so KEY may hold [ ])
+_file_get() {
+  [ -r "$1" ] || return 0
+  awk -v k="$2" '
+    /^[ \t]*#/ { next }
+    { line = $0; sub(/^[ \t]+/, "", line)
+      if (substr(line, 1, length(k) + 1) == k "=") v = substr(line, length(k) + 2) }
+    END { sub(/[ \t\r]+$/, "", v); print v }' "$1"
+}
+
+# cfg KEY -> env, then the per-machine conf, then the vault item's conf
+cfg() {
+  local k=$1 v
+  case "$k" in *\[*) v="" ;; *) v="${!k:-}" ;; esac
+  [ -n "$v" ] || v=$(_file_get "$CONF" "$k")
+  [ -n "$v" ] || v=$(_file_get "$VAULT_DIR/nfs.conf" "$k")
+  printf '%s' "$v"
+}
+
+cfg_source() {   # where the realm came from, for --status
+  if [ -n "${NFS_REALM:-}" ]; then echo "environment"
+  elif [ -n "$(_file_get "$CONF" NFS_REALM)" ]; then echo "$CONF"
+  elif [ -n "$(_file_get "$VAULT_DIR/nfs.conf" NFS_REALM)" ]; then echo "$VAULT_DIR/nfs.conf (vault)"
+  else echo ""; fi
+}
+
+principal() {
+  local p; p=$(cfg NFS_PRINCIPAL)
+  [ -n "$p" ] || p="${USER:-$(id -un)}@$(cfg NFS_REALM)"
+  printf '%s' "$p"
+}
+
+keytab() {   # the first keytab that exists, or nothing
+  local f
+  for f in "${NFS_KEYTAB:-}" "$HOME/.config/code-monkeys/nfs.keytab" "$VAULT_DIR/user.keytab"; do
+    [ -n "$f" ] && [ -r "$f" ] && { printf '%s' "$f"; return 0; }
+  done
+  return 0
+}
+
+need_config() {
+  [ -n "$(cfg NFS_REALM)" ] && [ -n "$(cfg NFS_KDC)" ] && return 0
+  err "no realm/KDC configured: set NFS_REALM and NFS_KDC, put them in $CONF,"
+  err "  or 'vault unlock nfs' — or run '$ME --setup' on a terminal to be asked (this repo is public and names none)"
+  exit 2
+}
+
+in_container() {
+  case "${NFS_IN_CONTAINER:-}" in 1) return 0 ;; 0) return 1 ;; esac
+  [ -f /.dockerenv ]
+}
+
+refuse_container() {
+  in_container || return 0
+  die 1 "refused: this is a container — NFS is mounted on the host, then reaches a primate through its workspace mount"
+}
+
+# as_root CMD...: run directly when already root or when NFS_SUDO is empty, else through sudo
+as_root() {
+  if [ -z "$SUDO" ] || [ "$(id -u)" = 0 ]; then "$@"; else "$SUDO" "$@"; fi
+}
+
+# ------------------------------------------------------------- krb5.conf ---
+
+krb5_text() {
+  local realm kdc dom
+  realm=$(cfg NFS_REALM); kdc=$(cfg NFS_KDC); dom=$(cfg NFS_DOMAIN)
+  say "$MARK"
+  say "[libdefaults]"
+  say "    default_realm = $realm"
+  say "    dns_lookup_realm = false"
+  say "    dns_lookup_kdc = false"
+  say "    rdns = false"
+  say "    dns_canonicalize_hostname = false"
+  say "    forwardable = true"
+  say "    ticket_lifetime = 10h"
+  say "    renew_lifetime = 7d"
+  say "[realms]"
+  say "    $realm = {"
+  say "        kdc = $kdc"
+  say "    }"
+  if [ -n "$dom" ]; then
+    say "[domain_realm]"
+    say "    .$dom = $realm"
+    say "    $dom = $realm"
+  fi
+}
+
+# 0 = usable for the realm as it stands; 1 = absent; 2 = present but does not know the realm
+krb5_state() {
+  local realm; realm=$(cfg NFS_REALM)
+  [ -e "$KRB5_CONF" ] || return 1
+  grep -Eq "^[[:space:]]*default_realm[[:space:]]*=[[:space:]]*$realm[[:space:]]*$" "$KRB5_CONF" 2>/dev/null || return 2
+  grep -Eq "^[[:space:]]*$realm[[:space:]]*=[[:space:]]*\{" "$KRB5_CONF" 2>/dev/null || return 2
+  return 0
+}
+
+write_krb5() {   # [--force]
+  local force=${1:-} tmp st
+  krb5_state; st=$?
+  if [ "$st" = 0 ] && { [ "$force" != --force ] || ! grep -Fqx "$MARK" "$KRB5_CONF"; }; then
+    say "krb5.conf: $KRB5_CONF already knows realm $(cfg NFS_REALM) — left as it is"
+    return 0
+  fi
+  if [ "$st" = 2 ] && ! grep -Fqx "$MARK" "$KRB5_CONF" && [ "$force" != --force ]; then
+    err "$KRB5_CONF exists, is not ours, and does not set realm $(cfg NFS_REALM) as default."
+    err "  Add the realm to it by hand, or re-run '$ME --setup --force' to replace it (a .bak copy is kept)."
+    return 1
+  fi
+  tmp=$(mktemp "${TMPDIR:-/tmp}/nfs-krb5.XXXXXX") || return 1
+  krb5_text > "$tmp"
+  if [ -w "$(dirname "$KRB5_CONF")" ] && { [ ! -e "$KRB5_CONF" ] || [ -w "$KRB5_CONF" ]; }; then
+    [ -e "$KRB5_CONF" ] && cp -p "$KRB5_CONF" "$KRB5_CONF.bak"
+    cat "$tmp" > "$KRB5_CONF" && chmod 644 "$KRB5_CONF"; st=$?
+  else
+    say "krb5.conf: writing $KRB5_CONF needs root — sudo may ask for this machine's password"
+    [ -e "$KRB5_CONF" ] && as_root cp -p "$KRB5_CONF" "$KRB5_CONF.bak"
+    as_root install -m 644 "$tmp" "$KRB5_CONF"; st=$?
+  fi
+  rm -f "$tmp"
+  [ "$st" = 0 ] || { err "could not write $KRB5_CONF"; return 1; }
+  say "krb5.conf: wrote $KRB5_CONF (realm $(cfg NFS_REALM), kdc $(cfg NFS_KDC))"
+}
+
+# ---------------------------------------------------------------- ticket ---
+
+have_ticket() { klist -s >/dev/null 2>&1; }
+
+login() {
+  local p kt
+  p=$(principal); kt=$(keytab)
+  if [ -n "$kt" ]; then
+    # -k -t is spelled the same by MIT and by macOS's Heimdal
+    if kinit -k -t "$kt" "$p" >/dev/null 2>"${TMPDIR:-/tmp}/nfs-kinit.$$"; then
+      rm -f "${TMPDIR:-/tmp}/nfs-kinit.$$"
+      say "ticket: $p (keytab $kt)"
+      return 0
+    fi
+    err "kinit with keytab $kt failed for $p:"
+    sed 's/^/  /' "${TMPDIR:-/tmp}/nfs-kinit.$$" >&2; rm -f "${TMPDIR:-/tmp}/nfs-kinit.$$"
+    err "  (a keytab goes stale when the principal's password is changed — export it again)"
+    return 1
+  fi
+  if [ ! -t 0 ]; then
+    err "no keytab found and no terminal to ask for a password on."
+    err "  Looked for: \$NFS_KEYTAB, $HOME/.config/code-monkeys/nfs.keytab, $VAULT_DIR/user.keytab"
+    return 3
+  fi
+  say "No keytab found — kinit will ask for the KERBEROS password of $p"
+  say "  (the KDC's password for that principal; not this machine's login password)"
+  kinit "$p" || { err "kinit failed for $p"; return 1; }
+  say "ticket: $p (password)"
+}
+
+ensure_ticket() { have_ticket || login; }
+
+# ---------------------------------------------------------------- mounts ---
+
+# abs PATH -> absolute path, ~ already expanded by the shell; the dir need not exist
+abs() {
+  local p=$1
+  case "$p" in /*) : ;; *) p="$PWD/$p" ;; esac
+  while [ "${#p}" -gt 1 ]; do case "$p" in */) p="${p%/}" ;; *) break ;; esac; done
+  if [ -d "$p" ]; then (cd "$p" && pwd -P); else printf '%s\n' "$p"; fi
+}
+
+# mounted_source TARGET -> what is mounted at TARGET (any filesystem), or nothing
+mounted_source() {
+  mount 2>/dev/null | awk -v t="$1" '
+    { i = index($0, " on " t " "); if (i) { print substr($0, 1, i - 1); exit } }'
+}
+
+nfs_mounts() { mount 2>/dev/null | grep -E '(\(nfs[,)]| type nfs4? )' || true; }
+
+# remote_of SPEC -> SERVER:/path, or exit 2
+remote_of() {
+  local spec=$1 server path root
+  case "$spec" in
+    *:/*) printf '%s' "$spec"; return 0 ;;                 # explicit server:/abs/path, taken as-is
+    */*)  server=${spec%%/*}; path=${spec#*/} ;;
+    *)    die 2 "'$spec' is not SERVER/PATH (e.g. files.example/Software)" ;;
+  esac
+  [ -n "$server" ] && [ -n "$path" ] || die 2 "'$spec' is not SERVER/PATH (e.g. files.example/Software)"
+  case "/$path/" in */../*) die 2 "'$spec': '..' is not allowed in the share path" ;; esac
+  root=$(cfg "NFS_EXPORT_ROOT[$server]"); [ -n "$root" ] || root=$(cfg NFS_EXPORT_ROOT)
+  while :; do case "$root" in */) root="${root%/}" ;; *) break ;; esac; done
+  while :; do case "$path" in /*) path="${path#/}" ;; */) path="${path%/}" ;; *) break ;; esac; done
+  [ -z "$root" ] || case "$root" in /*) : ;; *) root="/$root" ;; esac
+  printf '%s:%s/%s' "$server" "$root" "$path"
+}
+
+do_mount() {
+  [ "$#" = 2 ] || die 2 "usage: $ME --mount SERVER/PATH TARGET"
+  refuse_container; need_config
+  local remote target cur opts rc
+  remote=$(remote_of "$1") || exit $?
+  target=$(abs "$2")
+  cur=$(mounted_source "$target")
+  if [ -n "$cur" ]; then
+    [ "$cur" = "$remote" ] && { say "mount: $remote is already on $target"; ensure_ticket; return $?; }
+    die 1 "$target already has $cur mounted on it (wanted $remote) — '$ME --umount $target' first"
+  fi
+  krb5_state || die 1 "$KRB5_CONF is missing or does not know realm $(cfg NFS_REALM) — run '$ME --setup' first"
+  ensure_ticket || return $?
+  if [ ! -d "$target" ]; then mkdir -p "$target" || die 1 "cannot create $target"; fi
+  opts=$(cfg NFS_MOUNT_OPTS); [ -n "$opts" ] || opts="vers=4,sec=krb5"
+  # macOS lets a user mount onto a directory they own; Linux never does. Try unprivileged there first.
+  if [ "$OS" = Darwin ] && mount -t nfs -o "$opts" "$remote" "$target" 2>/dev/null; then
+    say "mount: $remote on $target ($opts)"; return 0
+  fi
+  [ -z "$SUDO" ] || [ "$(id -u)" = 0 ] || say "mount: needs root — sudo may ask for this machine's password"
+  as_root mount -t nfs -o "$opts" "$remote" "$target"; rc=$?
+  if [ "$rc" != 0 ]; then
+    err "mount of $remote on $target failed (rc=$rc)."
+    err "  The server speaks NFSv4 + Kerberos only: check '$ME --status', that the share path is right"
+    err "  (NFS_EXPORT_ROOT maps SERVER/PATH to SERVER:<root>/PATH), and that port 2049 is reachable."
+    return 1
+  fi
+  say "mount: $remote on $target ($opts)"
+}
+
+do_umount() {
+  [ "$#" = 1 ] || die 2 "usage: $ME --umount TARGET"
+  refuse_container
+  local target; target=$(abs "$1")
+  [ -n "$(mounted_source "$target")" ] || { say "umount: nothing is mounted on $target"; return 0; }
+  if [ "$OS" = Darwin ] && umount "$target" 2>/dev/null; then say "umount: $target"; return 0; fi
+  as_root umount "$target" || die 1 "umount of $target failed (is something using it?)"
+  say "umount: $target"
+}
+
+# ----------------------------------------------------------------- setup ---
+
+ask() {   # PROMPT -> answer on stdout (prompt on stderr)
+  local a; printf '%s' "$1" >&2; IFS= read -r a || true; printf '%s' "$a"
+}
+
+do_setup() {
+  local force=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in --force) force=--force ;; *) die 2 "usage: $ME --setup [--force]" ;; esac; shift
+  done
+  refuse_container
+  if [ -z "$(cfg NFS_REALM)" ] || [ -z "$(cfg NFS_KDC)" ]; then
+    [ -t 0 ] || need_config
+    say "No realm/KDC configured — answers are saved to $CONF"
+    local realm kdc dom root
+    realm=$(ask "Kerberos realm (e.g. EXAMPLE): ");            [ -n "$realm" ] || die 2 "a realm is required"
+    kdc=$(ask "KDC host (e.g. kdc.example): ");                [ -n "$kdc" ]   || die 2 "a KDC host is required"
+    dom=$(ask "DNS domain mapped to the realm (blank = none): ")
+    root=$(ask "Export root, so SERVER/PATH means SERVER:<root>/PATH (blank = none): ")
+    umask 077; mkdir -p "$(dirname "$CONF")" || die 1 "cannot create $(dirname "$CONF")"
+    {
+      say "# written by nfs --setup (PRIVATE — per-machine; never commit)"
+      say "NFS_REALM=$realm"; say "NFS_KDC=$kdc"
+      [ -z "$dom" ]  || say "NFS_DOMAIN=$dom"
+      [ -z "$root" ] || say "NFS_EXPORT_ROOT=$root"
+    } > "$CONF" || die 1 "cannot write $CONF"
+    chmod 600 "$CONF"
+    say "config: wrote $CONF"
+  else
+    say "config: realm $(cfg NFS_REALM), kdc $(cfg NFS_KDC) (from $(cfg_source))"
+  fi
+  write_krb5 $force || return 1
+  login || return $?
+  say "setup: done — mount with '$ME --mount SERVER/PATH TARGET'"
+}
+
+# ---------------------------------------------------------------- status ---
+
+do_status() {
+  local bad=0 src kt st m
+  src=$(cfg_source)
+  if [ -n "$src" ]; then say "config:    realm $(cfg NFS_REALM), kdc $(cfg NFS_KDC) (from $src)"
+  else say "config:    MISSING — no NFS_REALM/NFS_KDC in the environment, $CONF or the vault item"; bad=1; fi
+  if [ -n "$src" ]; then
+    krb5_state; st=$?
+    case "$st" in
+      0) say "krb5.conf: $KRB5_CONF knows the realm" ;;
+      1) say "krb5.conf: MISSING ($KRB5_CONF) — run '$ME --setup'"; bad=1 ;;
+      *) say "krb5.conf: $KRB5_CONF does not set realm $(cfg NFS_REALM) — run '$ME --setup'"; bad=1 ;;
+    esac
+    say "principal: $(principal)"
+  fi
+  kt=$(keytab)
+  if [ -n "$kt" ]; then say "keytab:    $kt"; else say "keytab:    none (tickets need the Kerberos password)"; fi
+  if have_ticket; then
+    say "ticket:    valid"
+    klist 2>/dev/null | sed 's/^/           /'
+  else
+    say "ticket:    NONE or expired — run '$ME --login'"; bad=1
+  fi
+  m=$(nfs_mounts)
+  if [ -n "$m" ]; then say "mounts:"; printf '%s\n' "$m" | sed 's/^/           /'; else say "mounts:    none"; fi
+  return "$bad"
+}
+
+# ------------------------------------------------------------------ main ---
+
+[ "$#" -ge 1 ] || { usage >&2; exit 2; }
+cmd=$1; shift
+case "$cmd" in
+  --setup)            do_setup "$@" ;;
+  --mount)            do_mount "$@" ;;
+  --umount|--unmount) do_umount "$@" ;;
+  --login)            [ "$#" = 0 ] || die 2 "usage: $ME --login"; need_config; login ;;
+  --status)           [ "$#" = 0 ] || die 2 "usage: $ME --status"; do_status ;;
+  -h|--help)          usage ;;
+  *)                  err "unknown command: $cmd"; usage >&2; exit 2 ;;
+esac
