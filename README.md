@@ -345,7 +345,7 @@ nfs --setup                                   # write /etc/krb5.conf (one sudo p
 nfs --mount files.example/Software ~/NFS/Software
 nfs --status                                  # config, ticket, mounts; says what is wrong
 nfs --login                                   # fresh ticket (they last 10h) — no prompt with a keytab
-nfs --umount ~/NFS/Software
+nfs --umount ~/NFS/Software                   # --force for a mount that has stopped responding
 ```
 
 This repo names no realm or server. Settings are `KEY=VALUE` lines from the environment, then
@@ -365,7 +365,9 @@ password. Make the keytab once on the KDC, keeping the password valid:
 `kadmin.local -q "ktadd -norandkey -k user.keytab <principal>"`. On macOS the mount needs no sudo (a
 user may mount onto a directory they own); on Linux it does. An existing `krb5.conf` that already
 knows the realm is left alone, and a foreign one is never replaced without `--setup --force` (a `.bak`
-is kept). Tests: `uv run --no-project --with pytest pytest -q tests/test_nfs.py`.
+is kept). Tickets last 10 hours and nothing renews them yet: a mount whose ticket has lapsed *hangs*
+rather than failing (`nfs --status` flags it `NOT RESPONDING`) until `nfs --login` is run in the terminal
+that mounted it. Tests: `uv run --no-project --with pytest pytest -q tests/test_nfs.py`.
 
 ## Repository Layout
 

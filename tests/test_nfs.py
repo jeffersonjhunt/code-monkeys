@@ -1,6 +1,6 @@
 """bin/nfs: Kerberos NFSv4 setup + mount for a workstation. No realm, KDC or server is named in this public repo
 (exit 2 without one); settings resolve env > per-machine conf > the `nfs` vault item; the credential is a keytab
-(else a password prompt, else exit 3 with no terminal); krb5.conf is written once and never clobbered when it is
+(with none and no terminal: exit 3 — the interactive password and --setup prompts are NOT exercised here); krb5.conf is written once and never clobbered when it is
 someone else's; a mount is idempotent and always asks for vers=4,sec=krb5. Stub kinit/klist/mount/umount/sudo on
 PATH record every call — no real KDC, no real mount.
 
@@ -22,23 +22,26 @@ STUBS = {
     "kinit": r'''#!/bin/sh
 printf 'kinit %s\n' "$*" >> "$STUB/calls"
 [ -e "$STUB/kinit-fail" ] && { echo "kinit: Preauthentication failed" >&2; exit 1; }
-: > "$STUB/ticket"
+for a; do last=$a; done
+printf '%s\n' "$last" > "$STUB/ticket"
 ''',
     "klist": r'''#!/bin/sh
 [ -e "$STUB/ticket" ] || exit 1
-[ "$1" = "-s" ] || echo "Principal: someone@EXAMPLE"
+[ "$1" = "-s" ] || { echo "Credentials cache: API:0"; echo "        Principal: $(cat "$STUB/ticket")"; }
 ''',
     # mount: no args = list; with args = mount, refused without sudo when $STUB/mount-needs-root exists
     "mount": r'''#!/bin/sh
 [ "$#" = 0 ] && { cat "$STUB/mounts" 2>/dev/null; exit 0; }
 printf 'mount %s sudo=%s\n' "$*" "${VIA_SUDO:-0}" >> "$STUB/calls"
-[ -e "$STUB/mount-fail" ] && exit 32
-[ -e "$STUB/mount-needs-root" ] && [ "${VIA_SUDO:-0}" != 1 ] && exit 1
+[ -e "$STUB/mount-fail" ] && { echo "mount_nfs: can't mount: No such file or directory" >&2; exit 32; }
+[ -e "$STUB/mount-needs-root" ] && [ "${VIA_SUDO:-0}" != 1 ] && { echo "mount_nfs: Operation not permitted" >&2; exit 1; }
 for a; do prev=$last; last=$a; done
-printf '%s on %s (nfs, nodev, nosuid)\n' "$prev" "$last" >> "$STUB/mounts"
+if [ "$NFS_OS" = Linux ]; then printf '%s on %s type nfs4 (rw,relatime,vers=4.2,sec=krb5)\n' "$prev" "$last" >> "$STUB/mounts"
+else printf '%s on %s (nfs, nodev, nosuid)\n' "$prev" "$last" >> "$STUB/mounts"; fi
 ''',
     "umount": r'''#!/bin/sh
 printf 'umount %s sudo=%s\n' "$*" "${VIA_SUDO:-0}" >> "$STUB/calls"
+[ -e "$STUB/umount-busy" ] && { echo "umount: Resource busy" >&2; exit 1; }
 : > "$STUB/mounts"
 ''',
     "sudo": r'''#!/bin/sh
@@ -331,3 +334,188 @@ def test_runs_under_the_macos_system_bash_feature_set():
     src = NFS.read_text()
     for banned in ("declare -A", "local -A", "mapfile", "readarray", ",,}", "^^}", "&>>", "|&"):
         assert banned not in src, banned
+
+
+# ------------------------------------------------- review round 1 (each was a defect) ---
+
+def test_conf_forms_written_by_hand_are_read_and_a_missing_kdc_is_flagged(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    (vault / "nfs.conf").write_text('export NFS_REALM="EXAMPLE"\nNFS_KDC = kdc.example\nNFS_EXPORT_ROOT=\'/data\'\n')
+    rc, out = run(["--status"], e)
+    assert "realm EXAMPLE, kdc kdc.example" in out, out
+    run(["--mount", "files.example/Software", str(t / "m")], e)
+    assert " files.example:/data/Software " in calls(t)
+    (vault / "nfs.conf").write_text("NFS_REALM=EXAMPLE\n")
+    rc, out = run(["--status"], e)
+    assert rc == 1 and "NFS_KDC is MISSING" in out, out
+
+
+def test_a_value_that_is_not_a_plain_name_is_exit_2_before_anything_runs(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    for bad in ("MY REALM", "A+B", "X;touch y", "$(id)"):
+        for args in (["--setup"], ["--login"], ["--mount", "files.example/S", str(t / "m")]):
+            rc, out = run(args, dict(e, NFS_REALM=bad))
+            assert rc == 2 and "not a plain name" in out, (bad, args, out)
+    assert calls(t) == ""
+
+
+def test_the_realm_is_compared_as_a_string_not_a_pattern(env):
+    t, home, vault, e = env
+    vault_conf(vault); (vault / "user.keytab").write_bytes(b"\x05\x02")
+    (vault / "nfs.conf").write_text("NFS_REALM=EXAMPLE.ORG\nNFS_KDC=kdc.example\n")
+    (t / "etc" / "krb5.conf").write_text("[libdefaults]\n default_realm = EXAMPLEXORG\n[realms]\n EXAMPLEXORG = {\n }\n")
+    rc, out = run(["--status"], e)
+    assert rc == 1 and "does not set realm EXAMPLE.ORG" in out, out
+    (t / "etc" / "krb5.conf").write_text("[libdefaults]\n\tdefault_realm=EXAMPLE.ORG\n[realms]\n\tEXAMPLE.ORG = {\n }\n")
+    rc, out = run(["--status"], e)
+    assert "knows the realm" in out, out
+
+
+def test_a_second_force_keeps_the_copy_of_the_original(env):
+    t, home, vault, e = env
+    vault_conf(vault); (vault / "user.keytab").write_bytes(b"\x05\x02")
+    foreign = "[libdefaults]\n default_realm = OTHER.ORG\n"
+    (t / "etc" / "krb5.conf").write_text(foreign)
+    assert run(["--setup", "--force"], e)[0] == 0
+    assert run(["--setup", "--force"], e)[0] == 0
+    assert (t / "etc" / "krb5.conf.bak").read_text() == foreign
+
+
+def test_a_ticket_for_someone_else_does_not_count(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    (t / "ticket").write_text("mallory@ELSEWHERE\n")
+    rc, out = run(["--status"], e)
+    assert rc == 1 and "for mallory@ELSEWHERE, not alice@EXAMPLE" in out, out
+    rc, out = run(["--mount", "files.example/Software", str(t / "m")], e)
+    c = calls(t)
+    assert rc == 0 and "alice@EXAMPLE" in c and c.index("kinit") < c.index("mount -t nfs"), (out, c)
+    n = c.count("kinit")
+    run(["--mount", "files.example/Media", str(t / "m2")], e)      # now it IS ours: no second kinit
+    assert calls(t).count("kinit") == n
+
+
+def test_kinit_errors_leave_no_temp_file(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    (t / "kinit-fail").write_text("")
+    run(["--login"], e)
+    assert not [p.name for p in t.iterdir() if p.name.startswith("nfs-kinit")]
+
+
+def test_a_target_that_cannot_be_entered_is_still_found_in_the_mount_table(env):
+    t, home, vault, e = env
+    if os.geteuid() == 0:
+        pytest.skip("root can enter any directory")
+    ready(t, vault)
+    target = t / "locked"; target.mkdir()
+    (t / "mounts").write_text(f"files.example:/data/Software on {target} (nfs, nodev)\n")
+    target.chmod(0)
+    try:
+        rc, out = run(["--umount", str(target)], e)
+        assert rc == 0 and f"umount {target} " in calls(t), (out, calls(t))
+        (t / "mounts").write_text(f"files.example:/data/Software on {target} (nfs, nodev)\n")
+        rc, out = run(["--mount", "files.example/Software", str(target)], e)
+        assert rc == 0 and "already on" in out, out
+    finally:
+        target.chmod(0o755)
+
+
+def test_a_mount_point_that_merely_starts_with_the_target_is_not_it(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    target = t / "a"
+    (t / "mounts").write_text(f"files.example:/data/Other on {target} b (nfs, nodev)\n")
+    rc, out = run(["--umount", str(target)], e)
+    assert rc == 0 and "nothing is mounted" in out and "umount" not in calls(t), out
+    rc, out = run(["--mount", "files.example/Software", str(target)], e)
+    assert rc == 0 and "mount -t nfs" in calls(t), out
+
+
+def test_linux_mount_table_format(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    e = dict(e, NFS_OS="Linux")
+    target = t / "m"
+    assert run(["--mount", "files.example/Software", str(target)], e)[0] == 0
+    assert " type nfs4 " in (t / "mounts").read_text()
+    n = calls(t).count("mount -t nfs")
+    rc, out = run(["--mount", "files.example/Software", str(target)], e)
+    assert rc == 0 and "already on" in out and calls(t).count("mount -t nfs") == n, out
+    rc, out = run(["--status"], e)
+    assert f"files.example:/data/Software on {target} type nfs4" in out, out
+    rc, out = run(["--umount", str(target)], e)
+    assert rc == 0 and f"umount {target} sudo=1" in calls(t), out
+
+
+def test_macos_does_not_reach_for_sudo_when_the_failure_is_not_about_privilege(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    (t / "mount-fail").write_text("")
+    rc, out = run(["--mount", "files.example/Nope", str(t / "m")], e)
+    assert rc == 1 and "No such file or directory" in out, out       # the first error is shown, not swallowed
+    assert "sudo" not in calls(t).replace("sudo=0", "")
+
+
+def test_a_failed_umount_is_exit_1(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    target = t / "m"
+    run(["--mount", "files.example/Software", str(target)], e)
+    (t / "umount-busy").write_text("")
+    rc, out = run(["--umount", str(target)], e)
+    assert rc == 1 and "Resource busy" in out and "failed" in out, out
+    assert "sudo" not in calls(t).replace("sudo=0", "")              # busy is not a privilege problem
+
+
+def test_explicit_form_is_normalised_so_a_trailing_slash_stays_idempotent(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    target = t / "m"
+    assert run(["--mount", "files.example:/exports/raw/", str(target)], e)[0] == 0
+    assert f" files.example:/exports/raw {target} " in calls(t)
+    rc, out = run(["--mount", "files.example:/exports/raw//", str(target)], e)
+    assert rc == 0 and "already on" in out, out
+
+
+def test_mount_opts_come_from_config(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    run(["--mount", "files.example/Software", str(t / "m")], dict(e, NFS_MOUNT_OPTS="vers=4.2,sec=krb5p"))
+    assert "mount -t nfs -o vers=4.2,sec=krb5p files.example:/data/Software" in calls(t)
+
+
+def test_the_target_is_never_entered_so_a_hung_mount_cannot_hang_us(env):
+    """Found on a real Mac: a krb5 mount whose ticket lapsed overnight is 'not responding', and cd into it blocks
+    forever. The target is located through its parent and the mount table only."""
+    t, home, vault, e = env
+    ready(t, vault)
+    src = NFS.read_text()
+    body = src[src.index("abs() {"):src.index("mounted_source()")]
+    assert 'cd "$p"' not in body and '-d "$p"' not in body
+    real = t / "real"; real.mkdir(); (t / "link").symlink_to(real)       # the parent IS resolved
+    run(["--mount", "files.example/Software", str(t / "link" / "m")], e)
+    assert f" {real / 'm'} " in calls(t), calls(t)
+
+
+def test_status_flags_a_mount_that_has_stopped_responding(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    run(["--login"], e)
+    (t / "bin" / "nfsstat").write_text("#!/bin/sh\ncat <<EOF\n/Users/a/NFS/One from files.example:/data/One\n"
+                                       "     Status flags: 0x0\n/Users/a/NFS/Two from files.example:/data/Two\n"
+                                       "     Status flags: 0x2,not responding\nEOF\n")
+    (t / "bin" / "nfsstat").chmod(0o755)
+    rc, out = run(["--status"], e)
+    assert rc == 1 and "NOT RESPONDING: /Users/a/NFS/Two" in out and "NOT RESPONDING: /Users/a/NFS/One" not in out, out
+
+
+def test_umount_force_passes_f(env):
+    t, home, vault, e = env
+    ready(t, vault)
+    target = t / "m"
+    run(["--mount", "files.example/Software", str(target)], e)
+    rc, out = run(["--umount", "--force", str(target)], e)
+    assert rc == 0 and f"umount -f {target} " in calls(t), (out, calls(t))
