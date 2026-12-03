@@ -1,0 +1,126 @@
+#!/bin/zsh
+# tree.zsh - a pure-zsh replacement for the Unix `tree` command (macOS friendly)
+# Usage: tree.zsh [-adfCDh] [-L level] [-I pattern] [--dirsfirst] [dir ...]
+#   -a            include hidden files
+#   -d            directories only
+#   -f            print full path prefix for each entry
+#   -L level      max display depth
+#   -I pattern    exclude names matching zsh glob, e.g. 'node_modules|.git|*.log'
+#   -C            force color (default: color only when stdout is a TTY)
+#   --dirsfirst   list directories before files
+#   -h, --help    show help
+
+# Where a real tree(1) is installed (every Linux host and primate) it is used instead: this script is linked onto
+# PATH on all hosts, and must not shadow the full-featured binary there. A Mac has none, so it runs the zsh below
+# — which replaced a zfuncs function that started a `minion` container just to list a directory.
+# TREE_NATIVE names the binary to defer to (default /usr/bin/tree); set it empty to force the zsh version.
+[[ -n ${TREE_NATIVE-/usr/bin/tree} && -x ${TREE_NATIVE-/usr/bin/tree} ]] && exec ${TREE_NATIVE-/usr/bin/tree} "$@"
+
+emulate -L zsh
+setopt null_glob extended_glob no_nomatch
+
+typeset -g all=0 dirsonly=0 full=0 dirsfirst=0 maxdepth=0 ignore="" color=0
+typeset -gi ndirs=0 nfiles=0
+[[ -t 1 ]] && color=1
+
+usage() { sed -n '2,12p' "${(%):-%x}" | sed 's/^# \{0,1\}//'; }
+
+# Parse options
+local -a roots
+while (( $# )); do
+  case $1 in
+    -a) all=1 ;;
+    -d) dirsonly=1 ;;
+    -f) full=1 ;;
+    -C) color=1 ;;
+    -L) shift; maxdepth=${1:?-L needs a level} ;;
+    -I) shift; ignore=${1:?-I needs a pattern} ;;
+    --dirsfirst) dirsfirst=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; roots+=("$@"); break ;;
+    -[a-zA-Z][a-zA-Z]*)   # combined flags like -adf
+      local flags=${1#-} c
+      for c in ${(s::)flags}; do
+        case $c in
+          a) all=1 ;; d) dirsonly=1 ;; f) full=1 ;; C) color=1 ;;
+          *) print -u2 "tree.zsh: unknown option -$c"; exit 1 ;;
+        esac
+      done ;;
+    -*) print -u2 "tree.zsh: unknown option $1"; exit 1 ;;
+    *) roots+=("$1") ;;
+  esac
+  shift
+done
+(( ${#roots} )) || roots=(.)
+(( all )) && setopt glob_dots
+
+# Colorize a name based on type
+paint() {  # paint <path> <label>
+  local p=$1 label=$2
+  if (( ! color )); then print -rn -- "$label"; return; fi
+  if   [[ -L $p ]]; then print -rn -- $'\e[36m'"$label"$'\e[0m'
+  elif [[ -d $p ]]; then print -rn -- $'\e[1;34m'"$label"$'\e[0m'
+  elif [[ -x $p ]]; then print -rn -- $'\e[32m'"$label"$'\e[0m'
+  else print -rn -- "$label"; fi
+}
+
+walk() {  # walk <dir> <prefix> <depth>
+  local dir=$1 prefix=$2
+  local -i depth=$3
+  local -a entries kept dirs files
+  local e name
+  entries=("$dir"/*)
+
+  for e in $entries; do
+    name=${e:t}
+    [[ -n $ignore && $name == (${~ignore}) ]] && continue
+    (( dirsonly )) && [[ ! -d $e || -L $e ]] && continue
+    kept+=("$e")
+  done
+
+  if (( dirsfirst )); then
+    for e in $kept; do
+      if [[ -d $e && ! -L $e ]]; then dirs+=("$e"); else files+=("$e"); fi
+    done
+    kept=($dirs $files)
+  fi
+
+  local -i total=${#kept} i=0
+  local conn next label
+  for e in $kept; do
+    (( ++i ))
+    if (( i == total )); then conn="└── "; next="    "; else conn="├── "; next="│   "; fi
+    name=${e:t}
+    (( full )) && label=$e || label=$name
+    print -rn -- "${prefix}${conn}"
+    paint "$e" "$label"
+    [[ -L $e ]] && print -rn -- " -> ${$(readlink -- "$e")}"
+    print
+
+    if [[ -d $e && ! -L $e ]]; then
+      (( ndirs++ ))
+      if (( maxdepth == 0 || depth < maxdepth )); then
+        walk "$e" "${prefix}${next}" $(( depth + 1 ))
+      fi
+    else
+      (( nfiles++ ))
+    fi
+  done
+}
+
+local root
+for root in $roots; do
+  if [[ ! -d $root ]]; then
+    print -u2 "$root [error opening dir]"
+    continue
+  fi
+  paint "$root" "$root"; print
+  walk "${root%/}" "" 1
+done
+
+print
+if (( dirsonly )); then
+  print "$ndirs directories"
+else
+  print "$ndirs directories, $nfiles files"
+fi
