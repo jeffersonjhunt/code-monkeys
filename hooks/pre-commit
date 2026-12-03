@@ -28,6 +28,8 @@ fi
 # vault but are not things you rotate.
 
 ROTATION_DAYS=30
+# `nfs` is deliberately absent: its keytab changes only when the principal's Kerberos password does, so an
+# age warning would fire forever and mean nothing.
 ROTATION_ITEMS="ssh env aws"
 
 # Mirrors vault's resolution: explicit override, then the XDG data dir, then a

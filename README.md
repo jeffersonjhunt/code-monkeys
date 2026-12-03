@@ -294,7 +294,7 @@ make upgrade                 # upgrade all
 The `vault` script manages personal secrets as **SOPS + age** encrypted files stored in a separate
 private git repo (`~/.local/share/hemlighet`, under `code-monkeys/personal/`) — one encrypted `.sops` file per
 original file, binary mode, so everything round-trips byte-for-byte. This public repo never holds
-secrets, plaintext or encrypted. It manages five items:
+secrets, plaintext or encrypted. It manages six items:
 
 | Item | Type | Notes |
 |---|---|---|
@@ -303,6 +303,7 @@ secrets, plaintext or encrypted. It manages five items:
 | `aws/` | directory | excludes `amazonq/`, `sso/`, `cli/` |
 | `face` | file | |
 | `gitconfig` | file | |
+| `nfs/` | directory | `nfs.conf` + `user.keytab`, read in place by [`nfs`](#nfs-kerberos-file-shares) |
 
 The plaintext files are gitignored here; the encrypted copies live in hemlighet and travel via git.
 
@@ -333,6 +334,43 @@ can already decrypt, then commit + push hemlighet.
 2. Clone your secrets repo to `~/.local/share/hemlighet` and give it a `.sops.yaml` rule for `code-monkeys/personal/.*`
 3. Run `./vault lock --push` to encrypt and publish (or `./vault lock`, then commit + push hemlighet yourself)
 
+## NFS (Kerberos file shares)
+
+The fleet's file server exports **NFSv4 with `sec=krb5` only** — no NFSv3, no rpcbind, no `AUTH_SYS` — so
+Finder's `nfs://` and `showmount` time out, and a mount needs a `krb5.conf`, a Kerberos ticket and
+explicit `vers=4,sec=krb5`. `nfs` (a `bin/` shim) does all three:
+
+```bash
+nfs --setup                                   # write /etc/krb5.conf (one sudo prompt) + get a ticket
+nfs --mount files.example/Software ~/NFS/Software
+nfs --status                                  # config, ticket, mounts; says what is wrong
+nfs --login                                   # fresh ticket (they last 10h) — no prompt with a keytab
+nfs --umount ~/NFS/Software                   # --force for a mount that has stopped responding
+nfs --autorenew on                            # macOS: keep the ticket fresh (login agent, every 4h)
+```
+
+This repo names no realm or server. Settings are `KEY=VALUE` lines from the environment, then
+`~/.config/code-monkeys/nfs.conf`, then the vault's `nfs/nfs.conf`:
+
+```
+NFS_REALM=EXAMPLE              # required
+NFS_KDC=kdc.example            # required
+NFS_DOMAIN=example             # optional: DNS domain mapped to the realm
+NFS_EXPORT_ROOT=/data          # SERVER/PATH -> SERVER:/data/PATH  (NFS_EXPORT_ROOT[server]=... per server)
+```
+
+With none of them, `nfs --setup` asks and writes the per-machine file. The credential is a **keytab**
+(`$NFS_KEYTAB`, `~/.config/code-monkeys/nfs.keytab`, or the vault's `nfs/user.keytab`), so tickets need
+no prompt; without one `kinit` asks for the principal's *Kerberos* password, which is not the login
+password. Make the keytab once on the KDC, keeping the password valid:
+`kadmin.local -q "ktadd -norandkey -k user.keytab <principal>"`. On macOS the mount needs no sudo (a
+user may mount onto a directory they own); on Linux it does. An existing `krb5.conf` that already
+knows the realm is left alone, and a foreign one is never replaced without `--setup --force` (a `.bak`
+is kept). Tickets last 10 hours, and a mount whose ticket has lapsed *hangs* rather than failing
+(`nfs --status` flags it `NOT RESPONDING`). On macOS `nfs --autorenew on` prevents that: a LaunchAgent
+re-takes the ticket from the keytab at login and every 4 hours, in the desktop session where the mounts
+live (`off` removes it; it records the script's path, so re-run it if the checkout moves). Tests: `uv run --no-project --with pytest pytest -q tests/test_nfs.py`.
+
 ## Repository Layout
 
 ```
@@ -343,6 +381,7 @@ can already decrypt, then commit + push hemlighet.
 │   ├── primate-pull       # THE ECR pull — ensures <image>:latest is local; used by every shim,
 │   │                      #   by vault, and by primate() in zfuncs
 │   ├── aws                # local-first AWS CLI wrapper (falls back to minion container)
+│   ├── nfs                # Kerberos NFSv4 shares: --setup / --mount / --umount / --login / --status / --autorenew
 │   ├── spark-bench        # runs an eval harness in the spark-bench primate (see 007/skills/spark-bench/)
 │   ├── zoo                # top(1) for primates: list, attach, shell, kill, launch (python3, stdlib only)
 │   └── sops, age, age-keygen  # shims running the tools in the nyckel primate

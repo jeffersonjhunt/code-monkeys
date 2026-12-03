@@ -4,7 +4,7 @@
 #
 # Every secret is stored 1:1 as its own encrypted file (binary mode) in the
 # PRIVATE hemlighet repo under code-monkeys/personal/, mirroring the working
-# tree: env, gitconfig, face, aws/{config,credentials}, ssh/<file>. Runtime
+# tree: env, gitconfig, face, aws/{config,credentials}, ssh/<file>, nfs/{nfs.conf,user.keytab}. Runtime
 # state (ssh/known_hosts*, ssh/agent/, aws/cli|amazonq|sso caches) is never
 # stored. This repo is public — no secret, encrypted or not, ever lands here.
 #
@@ -48,7 +48,8 @@
 #                              to the admin-key path, prompting for a new passphrase,
 #                              so `show` can use it. Refuses to overwrite.
 #
-# Items: ssh env aws face gitconfig (default: all)
+# Items: ssh env aws face gitconfig nfs (default: all)
+#   nfs = nfs/nfs.conf (realm, KDC, export roots) + nfs/user.keytab, read in place by bin/nfs
 #
 # Syncing is plain git now: commit + push the hemlighet clone after locking.
 #
@@ -97,9 +98,9 @@ IMAGE="nyckel"
 ADMIN_KEY="${VAULT_ADMIN_KEY:-$AGE_DIR/admin.key.age}"
 
 # Display order matches the old vault.
-ITEMS="ssh env aws face gitconfig"
+ITEMS="ssh env aws face gitconfig nfs"
 
-_type_of() { case "$1" in ssh|aws) echo dir ;; *) echo file ;; esac; }
+_type_of() { case "$1" in ssh|aws|nfs) echo dir ;; *) echo file ;; esac; }
 
 # Working files never stored (runtime state). Directories are excluded
 # implicitly: only top-level regular files of a dir item are considered.
@@ -210,7 +211,7 @@ _require_main_checkout() {
   echo "         here: $SCRIPT_DIR" >&2
   echo "  main checkout: $main" >&2
   echo "" >&2
-  echo "  The plaintext items (ssh/, env, aws/, face, gitconfig) are gitignored, so they" >&2
+  echo "  The plaintext items (ssh/, env, aws/, face, gitconfig, nfs/) are gitignored, so they" >&2
   echo "  exist only in the main checkout. From here, lock would find nothing to encrypt" >&2
   echo "  and unlock would write your secrets into a throwaway worktree." >&2
   echo "" >&2
