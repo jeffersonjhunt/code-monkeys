@@ -315,13 +315,25 @@ The plaintext files are gitignored here; the encrypted copies live in hemlighet 
 ./vault rekey              # re-wrap data keys after editing recipients in hemlighet's .sops.yaml
 ```
 
+`status` and `lock` judge "changed" by **content**: every stored file is decrypted inside `nyckel` and
+compared byte for byte with the working file, so `DIFFERS` means "not what hemlighet holds" (lock it if
+yours is newer, `unlock --force <item>` to take hemlighet's) and `lock` re-encrypts exactly those files.
+They used to compare file times, which a `rekey` defeats — it rewrites every `.sops`, after which an
+unlocked edit that was never locked read "up to date" and `lock` skipped it. A machine with no age
+key cannot decrypt, so it falls back to file times and `status` says so.
+
+Content alone cannot tell "edited here, then rekeyed" from "changed on another machine, then pulled", so
+a differing file whose `.sops` is the **newer** one is shown as `(hemlighet newer)` and plain `lock`
+**refuses** — nothing is locked and no plaintext is removed — rather than publish what may be an older
+copy over it. Decide per item: `lock --force <item>` keeps yours, `unlock --force <item>` takes hemlighet's.
+
 Once unlocked, `setup` symlinks `ssh` → `~/.ssh`, `aws` → `~/.aws`, and `gitconfig` → `~/.gitconfig`.
 
 The clone location resolves as `VAULT_HEMLIGHET`, then `${XDG_DATA_HOME:-~/.local/share}/hemlighet`,
 then a legacy `~/hemlighet` if one still exists — so older machines keep working until you move
 theirs with `mv ~/hemlighet ~/.local/share/hemlighet`.
 
-Encryption runs containerized via the `nyckel` primate (age + sops; pulled from ECR on demand) — no
+Encryption runs containerized via the `nyckel` primate (age + sops; pulled from the fleet registry on demand) — no
 host installs. `bin/{sops,age,age-keygen}` are matching shims for ad-hoc use. Machine-to-machine
 sync is just git: `lock --push` on one box, then pull + `unlock` on another. A machine can only
 decrypt if its age key is a recipient — to add one, append its pubkey to the
