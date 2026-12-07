@@ -10,7 +10,7 @@
 #
 # Crypto runs in the `nyckel` container (Alpine + age + sops); age/sops are
 # never installed on a host or a Mac (no brew, ever). The image is pulled
-# from ECR on first use.
+# from the fleet registry on first use (bin/primate-pull).
 #
 # Usage: vault <command> [flags] [item ...]
 #
@@ -25,6 +25,12 @@
 #                              (without it, lock prints how to finish by hand)
 #   status [--local]           per-item state + hemlighet clone state
 #                              (--local skips the git fetch)
+#                              "Changed" means CONTENT for both lock and status:
+#                              each stored file is decrypted (in nyckel) and
+#                              compared with the working file. Only a host with
+#                              no age key falls back to file times, and says so —
+#                              a rekey rewrites every .sops, which made the old
+#                              time check call unlocked edits "up to date".
 #   rekey                      run `sops updatekeys` over all stored files
 #                              after editing recipients in hemlighet/.sops.yaml
 #   seal <src> <dest.sops>     encrypt ANY file (not a personal item) into the
@@ -149,7 +155,9 @@ _ensure_image() {
     echo "vault: primate-pull not found; cannot ensure ${IMAGE} is local." >&2
     exit 1
   fi
-  "$pp" "$IMAGE" || exit 1
+  # stdout -> stderr: a pull's progress line must never mix into the output of the
+  # nyckel command it precedes (_compare's verdict lines are parsed).
+  "$pp" "$IMAGE" >&2 || exit 1
 }
 
 # Run a command in nyckel with the hemlighet clone at /hl (rw), the repo at
@@ -275,6 +283,49 @@ _working() {
     done
 }
 
+# ------------------------------------------------------------ comparison ---
+
+# Is each working file the same as what hemlighet holds? Prints one line per
+# file: "<verdict> <path>", verdict one of
+#   same    decrypts to exactly the working file
+#   differs decrypts to something else
+#   new     nothing stored for it yet
+#   failed  could not decrypt (this host is not a recipient, a corrupt file...)
+#   time    no age key here, so judged by mtime: "time-same" / "time-differs"
+#
+# This used to be mtime alone (working file newer than its .sops). That is wrong
+# in both directions: `vault rekey` (sops updatekeys) rewrites every .sops, so
+# afterwards an unlocked edit that was never locked reads "up to date" and plain
+# `lock` skips it; and touching a file without changing it reads "stale". Content
+# is the only honest answer, so it is used wherever this host can decrypt. One
+# nyckel run decrypts every file inside the container (its /tmp, gone with --rm);
+# only the verdicts come out. "failed" is kept apart from "differs" on purpose:
+# not being able to look is not the same as having looked and found a change.
+_compare() {
+  [[ $# -gt 0 ]] || return 0
+  local f
+  if [[ ! -f "$AGE_DIR/keys.txt" ]]; then
+    for f in "$@"; do
+      if [[ ! -f "$HL/$HL_SUB/$f.sops" ]]; then echo "new $f"
+      elif [[ "$SCRIPT_DIR/$f" -nt "$HL/$HL_SUB/$f.sops" ]]; then echo "time-differs $f"
+      else echo "time-same $f"
+      fi
+    done
+    return 0
+  fi
+  _nyckel ro sh -c '
+    sub="$1"; shift
+    t=$(mktemp)
+    for f in "$@"; do
+      if [ ! -f "/hl/$sub/$f.sops" ]; then echo "new $f"; continue; fi
+      if ! sops -d --input-type binary --output-type binary "/hl/$sub/$f.sops" > "$t" 2>/dev/null; then
+        echo "failed $f"; continue
+      fi
+      if cmp -s "$t" "/repo/$f"; then echo "same $f"; else echo "differs $f"; fi
+    done
+    rm -f "$t"' sops-compare "$HL_SUB" "$@"
+}
+
 # -------------------------------------------------------------- commands ---
 
 do_unlock() {
@@ -360,18 +411,39 @@ do_lock() {
   items=$(_select_items ${sel[@]+"${sel[@]}"})
   _require_hl
 
-  local to_enc=() working=() item f sopsf unchanged=0
+  local to_enc=() working=() item f unchanged=0 v cmp_out n_failed=0
   for item in $items; do
     while IFS= read -r f; do
-      [[ -n "$f" ]] || continue
-      working+=("$f")
-      sopsf="$HL/$HL_SUB/$f.sops"
-      if ! $force && [[ -f "$sopsf" ]] && ! [[ "$SCRIPT_DIR/$f" -nt "$sopsf" ]]; then
-        unchanged=$((unchanged + 1))
-        continue
-      fi
-      to_enc+=("$f")
+      [[ -n "$f" ]] && working+=("$f")
     done < <(_working "$item")
+  done
+  # What to encrypt: every file whose content is not what hemlighet holds (see
+  # _compare; by mtime only where this host has no age key). A file that cannot
+  # be decrypted to compare falls back to mtime too — "can't look" must not
+  # overwrite hemlighet with what may be an older copy.
+  if $force; then
+    to_enc=(${working[@]+"${working[@]}"})
+  elif [[ ${#working[@]} -gt 0 ]]; then
+    cmp_out=$(_compare "${working[@]}") || cmp_out=""
+    if [[ $(printf '%s\n' "$cmp_out" | grep -c .) -ne ${#working[@]} ]]; then
+      echo "Error: could not compare the working files with hemlighet (is docker up? see above)." >&2
+      exit 1
+    fi
+    while read -r v f; do
+      [[ -n "$f" ]] || continue
+      case "$v" in
+        same|time-same) unchanged=$((unchanged + 1)) ;;
+        failed)
+          n_failed=$((n_failed + 1))
+          if [[ "$SCRIPT_DIR/$f" -nt "$HL/$HL_SUB/$f.sops" ]]; then to_enc+=("$f"); else unchanged=$((unchanged + 1)); fi ;;
+        *) to_enc+=("$f") ;;
+      esac
+    done <<< "$cmp_out"
+  fi
+  if [[ $n_failed -gt 0 ]]; then
+    echo "  note: $n_failed file(s) could not be decrypted to compare; judged by file time"
+  fi
+  for item in $items; do
     # Stored files whose plaintext is gone: flag, never silently drop.
     while IFS= read -r f; do
       [[ -n "$f" ]] || continue
@@ -516,18 +588,34 @@ do_status() {
   items=$(_select_items ${sel[@]+"${sel[@]}"})
   _require_hl
 
-  local item f sopsf verdict
-  local n_work n_stored n_stale n_orphan
+  # Every working file of every selected item, compared in ONE nyckel run.
+  local item f verdict all=() cmp_out
   for item in $items; do
-    n_work=0 n_stored=0 n_stale=0 n_orphan=0
     while IFS= read -r f; do
-      [[ -n "$f" ]] || continue
-      n_work=$((n_work + 1))
-      sopsf="$HL/$HL_SUB/$f.sops"
-      if [[ ! -f "$sopsf" || "$SCRIPT_DIR/$f" -nt "$sopsf" ]]; then
-        n_stale=$((n_stale + 1))
-      fi
+      [[ -n "$f" ]] && all+=("$f")
     done < <(_working "$item")
+  done
+  cmp_out=$(_compare ${all[@]+"${all[@]}"}) || cmp_out=""
+  if [[ ${#all[@]} -gt 0 && $(printf '%s\n' "$cmp_out" | grep -c .) -ne ${#all[@]} ]]; then
+    echo "Error: could not compare the working files with hemlighet (is docker up? see above)." >&2
+    exit 1
+  fi
+
+  local n_work n_stored n_diff n_new n_failed n_orphan by_time=false names v
+  for item in $items; do
+    n_work=0 n_stored=0 n_diff=0 n_new=0 n_failed=0 n_orphan=0 names=""
+    while read -r v f; do
+      [[ -n "$f" ]] || continue
+      case "$f" in "$item"|"$item"/*) ;; *) continue ;; esac
+      n_work=$((n_work + 1))
+      case "$v" in
+        same|time-same) ;;
+        differs|time-differs) n_diff=$((n_diff + 1)); names="$names ${f#"$item"/}" ;;
+        new)    n_new=$((n_new + 1)); names="$names ${f#"$item"/}(new)" ;;
+        failed) n_failed=$((n_failed + 1)) ;;
+      esac
+      [[ "$v" == time-* ]] && by_time=true
+    done <<< "$cmp_out"
     while IFS= read -r f; do
       [[ -n "$f" ]] || continue
       n_stored=$((n_stored + 1))
@@ -538,10 +626,15 @@ do_status() {
       verdict="NO VAULT"
     elif [[ $n_work -eq 0 ]]; then
       verdict="LOCKED ($n_stored file(s) in hemlighet)"
-    elif [[ $n_stale -gt 0 ]]; then
-      verdict="UNLOCKED (STALE — $n_stale of $n_work file(s) new/changed since last lock)"
+    elif [[ $((n_diff + n_new)) -gt 0 ]]; then
+      verdict="UNLOCKED (DIFFERS — $((n_diff + n_new)) of $n_work file(s) not as in hemlighet:${names})"
+    elif [[ $n_failed -gt 0 ]]; then
+      verdict="UNLOCKED (UNKNOWN — $n_failed of $n_work file(s) could not be decrypted to compare)"
     else
       verdict="UNLOCKED (up to date)"
+    fi
+    if [[ $n_failed -gt 0 && $((n_diff + n_new)) -gt 0 ]]; then
+      verdict="${verdict} [$n_failed could not be decrypted]"
     fi
     if [[ $n_orphan -gt 0 && $n_work -gt 0 ]]; then
       verdict="${verdict} [$n_orphan stored file(s) gone locally]"
@@ -552,6 +645,14 @@ do_status() {
   echo ""
   if [[ ! -f "$AGE_DIR/keys.txt" ]]; then
     echo "  age key: MISSING ($AGE_DIR/keys.txt) — unlock will fail; see 'vault --help'"
+  fi
+  if $by_time; then
+    echo "  compared:  BY FILE TIME ONLY (no age key, so nothing could be decrypted) —"
+    echo "             a rekey or a pull can hide a change; treat \"up to date\" as a guess"
+  elif [[ ${#all[@]} -gt 0 ]]; then
+    echo "  compared:  by content (each stored file decrypted and compared byte for byte)"
+    echo "             DIFFERS = not what hemlighet holds: lock it (--push) if yours is newer,"
+    echo "             or unlock --force <item> to take hemlighet's"
   fi
   local fetch_note="" head dirty upstream ahead_behind
   if $do_fetch; then
