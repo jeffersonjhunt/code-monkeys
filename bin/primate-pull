@@ -72,18 +72,34 @@ fi
 
 DOCKER_CMD=""
 
-_docker() {
-  if [[ -z "$DOCKER_CMD" ]]; then
-    if docker version >/dev/null 2>&1; then
-      DOCKER_CMD="docker"
-    elif sudo -n docker version >/dev/null 2>&1; then
-      DOCKER_CMD="sudo"
-    else
-      echo "${ME}: cannot reach a docker daemon (tried 'docker' and 'sudo -n docker')." >&2
-      echo "  On a host: is Docker running? Inside a primate: is the socket bind-mounted?" >&2
-      exit 1
+# Find the docker CLI and a daemon once, up front (called before each mode's first
+# _docker). It used to happen lazily inside the first _docker call, which in every mode
+# is `image inspect … >/dev/null 2>&1` — so the error went to /dev/null and the script
+# exited 1 in silence (vault then said "see above" about nothing). A missing CLI is its
+# own message: over a non-login ssh to a Mac, Docker Desktop's CLI is simply not on PATH.
+_docker_resolve() {
+  [[ -n "$DOCKER_CMD" ]] && return 0
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "${ME}: docker not found on PATH." >&2
+    if [[ "$(uname -s)" == Darwin ]]; then
+      echo "  Docker Desktop puts its CLI in \$HOME/.docker/bin (or /usr/local/bin); a non-login ssh" >&2
+      echo "  shell does not read ~/.zprofile, so add it to PATH there." >&2
     fi
+    exit 1
   fi
+  if docker version >/dev/null 2>&1; then
+    DOCKER_CMD="docker"
+  elif sudo -n docker version >/dev/null 2>&1; then
+    DOCKER_CMD="sudo"
+  else
+    echo "${ME}: cannot reach a docker daemon (tried 'docker' and 'sudo -n docker')." >&2
+    echo "  On a host: is Docker running? Inside a primate: is the socket bind-mounted?" >&2
+    exit 1
+  fi
+}
+
+_docker() {
+  _docker_resolve
   if [[ "$DOCKER_CMD" == "sudo" ]]; then
     # sudo resets the environment: carry DOCKER_CONFIG (the pull credential) and PATH across
     sudo -n env HOME="$HOME" PATH="$PATH" ${DOCKER_CONFIG:+DOCKER_CONFIG="$DOCKER_CONFIG"} docker "$@"
@@ -115,6 +131,8 @@ _remote_digest() {   # $1=image — prints the registry's :latest manifest diges
   curl -sSI ${CURL_CA[@]+"${CURL_CA[@]}"} ${token:+-H "Authorization: Bearer ${token}"} -H "Accept: ${accept}" "$man" 2>/dev/null \
     | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p' | head -1
 }
+
+_docker_resolve     # every mode below needs the daemon; fail loudly here, not under a redirect
 
 if [[ "$MODE" == check ]]; then
   REG="$(cm_registry "$ME")" || exit 2
