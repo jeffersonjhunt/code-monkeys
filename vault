@@ -31,6 +31,10 @@
 #                              no age key falls back to file times, and says so —
 #                              a rekey rewrites every .sops, which made the old
 #                              time check call unlocked edits "up to date".
+#                              A differing file whose .sops is the NEWER one
+#                              (pulled from another machine, or rekeyed) is a
+#                              conflict: plain lock refuses and locks nothing;
+#                              lock --force keeps yours, unlock --force theirs.
 #   rekey                      run `sops updatekeys` over all stored files
 #                              after editing recipients in hemlighet/.sops.yaml
 #   seal <src> <dest.sops>     encrypt ANY file (not a personal item) into the
@@ -326,6 +330,15 @@ _compare() {
     rm -f "$t"' sops-compare "$HL_SUB" "$@"
 }
 
+# True when hemlighet's .sops of <f> was written after the working file: content
+# alone cannot tell "edited here, then rekeyed" from "changed elsewhere, pulled",
+# so a differing file whose stored copy is the newer one is a conflict for the
+# human, never something lock overwrites on its own. (unlock sets the working
+# file's mtime to its .sops, so an untouched unlocked file is never "newer".)
+_theirs_newer() {
+  [[ -f "$HL/$HL_SUB/$1.sops" ]] && ! [[ "$SCRIPT_DIR/$1" -nt "$HL/$HL_SUB/$1.sops" ]]
+}
+
 # -------------------------------------------------------------- commands ---
 
 do_unlock() {
@@ -411,16 +424,18 @@ do_lock() {
   items=$(_select_items ${sel[@]+"${sel[@]}"})
   _require_hl
 
-  local to_enc=() working=() item f unchanged=0 v cmp_out n_failed=0
+  local to_enc=() working=() conflicts=() item f unchanged=0 v line cmp_out n_failed=0
   for item in $items; do
     while IFS= read -r f; do
       [[ -n "$f" ]] && working+=("$f")
     done < <(_working "$item")
   done
   # What to encrypt: every file whose content is not what hemlighet holds (see
-  # _compare; by mtime only where this host has no age key). A file that cannot
-  # be decrypted to compare falls back to mtime too — "can't look" must not
-  # overwrite hemlighet with what may be an older copy.
+  # _compare; by mtime only where this host has no age key). Never overwrite a
+  # NEWER stored copy on content alone (_theirs_newer): a differing file whose
+  # .sops is the newer one is a conflict and stops the lock, and one that cannot
+  # be decrypted is judged by mtime — "can't look" must not overwrite hemlighet
+  # with what may be an older copy. --force skips all of this.
   if $force; then
     to_enc=(${working[@]+"${working[@]}"})
   elif [[ ${#working[@]} -gt 0 ]]; then
@@ -429,19 +444,33 @@ do_lock() {
       echo "Error: could not compare the working files with hemlighet (is docker up? see above)." >&2
       exit 1
     fi
-    while read -r v f; do
-      [[ -n "$f" ]] || continue
+    while IFS= read -r line; do
+      v=${line%% *} f=${line#* }
+      [[ -n "$line" && -n "$f" ]] || continue
       case "$v" in
         same|time-same) unchanged=$((unchanged + 1)) ;;
         failed)
           n_failed=$((n_failed + 1))
-          if [[ "$SCRIPT_DIR/$f" -nt "$HL/$HL_SUB/$f.sops" ]]; then to_enc+=("$f"); else unchanged=$((unchanged + 1)); fi ;;
+          if _theirs_newer "$f"; then unchanged=$((unchanged + 1)); else to_enc+=("$f"); fi ;;
+        differs)
+          if _theirs_newer "$f"; then conflicts+=("$f"); else to_enc+=("$f"); fi ;;
         *) to_enc+=("$f") ;;
       esac
     done <<< "$cmp_out"
   fi
   if [[ $n_failed -gt 0 ]]; then
     echo "  note: $n_failed file(s) could not be decrypted to compare; judged by file time"
+  fi
+  # Refuse BEFORE encrypting anything or removing any plaintext: skipping just the
+  # conflicts would still delete their plaintext below (no --keep) and lose them.
+  if [[ ${#conflicts[@]} -gt 0 ]]; then
+    echo "Error: hemlighet holds a NEWER, different copy of ${#conflicts[@]} file(s):" >&2
+    printf '    %s\n' "${conflicts[@]}" >&2
+    echo "  It was pulled from another machine or rekeyed, so locking would overwrite it" >&2
+    echo "  with what may be an older copy. Nothing was locked. Decide per item:" >&2
+    echo "    keep yours:         ./vault lock --force <item>" >&2
+    echo "    take hemlighet's:   ./vault unlock --force <item>   (replaces every file of the item)" >&2
+    exit 1
   fi
   for item in $items; do
     # Stored files whose plaintext is gone: flag, never silently drop.
@@ -601,16 +630,24 @@ do_status() {
     exit 1
   fi
 
-  local n_work n_stored n_diff n_new n_failed n_orphan by_time=false names v
+  local n_work n_stored n_diff n_new n_failed n_orphan by_time=false names v line n_theirs=0
   for item in $items; do
     n_work=0 n_stored=0 n_diff=0 n_new=0 n_failed=0 n_orphan=0 names=""
-    while read -r v f; do
-      [[ -n "$f" ]] || continue
+    while IFS= read -r line; do
+      v=${line%% *} f=${line#* }
+      [[ -n "$line" && -n "$f" ]] || continue
       case "$f" in "$item"|"$item"/*) ;; *) continue ;; esac
       n_work=$((n_work + 1))
       case "$v" in
         same|time-same) ;;
-        differs|time-differs) n_diff=$((n_diff + 1)); names="$names ${f#"$item"/}" ;;
+        differs)
+          n_diff=$((n_diff + 1))
+          if _theirs_newer "$f"; then
+            names="$names ${f#"$item"/}(hemlighet newer)"; n_theirs=$((n_theirs + 1))
+          else
+            names="$names ${f#"$item"/}"
+          fi ;;
+        time-differs) n_diff=$((n_diff + 1)); names="$names ${f#"$item"/}" ;;
         new)    n_new=$((n_new + 1)); names="$names ${f#"$item"/}(new)" ;;
         failed) n_failed=$((n_failed + 1)) ;;
       esac
@@ -651,8 +688,13 @@ do_status() {
     echo "             a rekey or a pull can hide a change; treat \"up to date\" as a guess"
   elif [[ ${#all[@]} -gt 0 ]]; then
     echo "  compared:  by content (each stored file decrypted and compared byte for byte)"
-    echo "             DIFFERS = not what hemlighet holds: lock it (--push) if yours is newer,"
-    echo "             or unlock --force <item> to take hemlighet's"
+    echo "             DIFFERS = not what hemlighet holds. Keep yours: lock --force <item> (--push)."
+    echo "             Take hemlighet's: unlock --force <item> — replaces EVERY file of that item,"
+    echo "             so lock any file you changed here first."
+    if [[ $n_theirs -gt 0 ]]; then
+      echo "             (hemlighet newer) = its copy was written after yours: pulled from another"
+      echo "             machine, or rekeyed. Plain lock refuses these rather than overwrite them."
+    fi
   fi
   local fetch_note="" head dirty upstream ahead_behind
   if $do_fetch; then

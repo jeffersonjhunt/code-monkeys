@@ -166,8 +166,9 @@ def test_rekey_hidden_edit_reads_differs(v):
     v.stored("env", "TOKEN=old\n", age=0)
     r = v.run("status", "--local", "env")
     assert r.returncode == 0, r.stderr
-    assert "DIFFERS" in v.line(r.stdout, "env"), r.stdout
-    assert "by content" in r.stdout
+    ln = v.line(r.stdout, "env")
+    assert "DIFFERS" in ln and "env(hemlighet newer)" in ln, r.stdout
+    assert "by content" in r.stdout and "Plain lock refuses" in r.stdout
 
 
 def test_touched_but_identical_reads_up_to_date(v):
@@ -225,9 +226,9 @@ def test_locked_and_no_vault_verdicts_unchanged(v):
 
 # -------------------------------------------------------------------- lock ---
 
-def test_lock_encrypts_a_rekey_hidden_edit_and_skips_a_touched_file(v):
-    v.working("env", "TOKEN=new\n", age=3600)
-    env_sops = v.stored("env", "TOKEN=old\n", age=0)
+def test_lock_encrypts_a_local_edit_and_skips_a_touched_file(v):
+    v.working("env", "TOKEN=new\n", age=0)
+    env_sops = v.stored("env", "TOKEN=old\n", age=3600)
     v.working("face", "same\n", age=0)
     face_sops = v.stored("face", "same\n", age=3600)
     face_before = (face_sops.read_bytes(), face_sops.stat().st_mtime)
@@ -237,6 +238,49 @@ def test_lock_encrypts_a_rekey_hidden_edit_and_skips_a_touched_file(v):
     assert env_sops.read_text() == MAGIC + "TOKEN=new\n"
     assert (face_sops.read_bytes(), face_sops.stat().st_mtime) == face_before, "an identical file was re-encrypted"
     assert "unchanged: 1 file(s)" in r.stdout
+
+
+def test_lock_refuses_to_overwrite_a_newer_stored_copy(v):
+    """Another machine locked a change and this one pulled it: the local plaintext is the OLD one.
+    Content differs and the .sops is newer -- plain lock must not publish the old copy over it,
+    must lock nothing else either, and must not remove any plaintext (no --keep here)."""
+    env_work = v.working("env", "TOKEN=mine-old\n", age=3600)
+    env_sops = v.stored("env", "TOKEN=theirs-new\n", age=0)
+    v.working("face", "changed here\n", age=0)
+    face_sops = v.stored("face", "before\n", age=3600)
+    before = (env_sops.read_bytes(), face_sops.read_bytes())
+
+    r = v.run("lock", "env", "face")
+    assert r.returncode != 0
+    assert "NEWER, different copy" in r.stderr and "env" in r.stderr
+    assert (env_sops.read_bytes(), face_sops.read_bytes()) == before, "lock wrote something"
+    assert env_work.exists() and (v.repo / "face").exists(), "plaintext was removed"
+
+
+def test_lock_force_keeps_mine_after_a_rekey(v):
+    """The rekey case: edited here, then the .sops was rewritten. --force is the way to keep it."""
+    v.working("env", "TOKEN=edited-here\n", age=3600)
+    env_sops = v.stored("env", "TOKEN=old\n", age=0)
+    r = v.run("lock", "--keep", "--force", "env")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert env_sops.read_text() == MAGIC + "TOKEN=edited-here\n"
+
+
+def test_lock_reencrypts_an_undecryptable_file_that_is_newer_here(v):
+    v.working("face", "mine-new\n", age=0)
+    face_sops = v.stored("face", "theirs\n", age=3600, header=OTHER)
+    r = v.run("lock", "--keep", "face")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert face_sops.read_text() == MAGIC + "mine-new\n"
+
+
+def test_a_file_name_with_spaces_survives_the_verdict_round_trip(v):
+    v.working("ssh/odd name ", "new\n", age=0)
+    sops = v.stored("ssh/odd name ", "old\n", age=3600)
+    assert "odd" in v.line(v.run("status", "--local", "ssh").stdout, "ssh")
+    r = v.run("lock", "--keep", "ssh")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert sops.read_text() == MAGIC + "new\n"
 
 
 def test_lock_does_not_overwrite_what_it_cannot_decrypt_unless_newer(v):

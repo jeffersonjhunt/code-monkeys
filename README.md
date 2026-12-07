@@ -322,6 +322,11 @@ They used to compare file times, which a `rekey` defeats — it rewrites every `
 unlocked edit that was never locked read "up to date" and `lock` skipped it. A machine with no age
 key cannot decrypt, so it falls back to file times and `status` says so.
 
+Content alone cannot tell "edited here, then rekeyed" from "changed on another machine, then pulled", so
+a differing file whose `.sops` is the **newer** one is shown as `(hemlighet newer)` and plain `lock`
+**refuses** — nothing is locked and no plaintext is removed — rather than publish what may be an older
+copy over it. Decide per item: `lock --force <item>` keeps yours, `unlock --force <item>` takes hemlighet's.
+
 Once unlocked, `setup` symlinks `ssh` → `~/.ssh`, `aws` → `~/.aws`, and `gitconfig` → `~/.gitconfig`.
 
 The clone location resolves as `VAULT_HEMLIGHET`, then `${XDG_DATA_HOME:-~/.local/share}/hemlighet`,
