@@ -64,6 +64,39 @@ def test_all_local_needs_no_registry_so_the_shims_keep_working(env):
     assert "pull" not in (t / "calls").read_text()
 
 
+def path_without(tmp_path, *names):
+    """A PATH dir linking every command on the real PATH except `names` (docker, sudo): sudo must go
+    too, or `sudo -n docker` finds the container's own docker through secure_path."""
+    d = tmp_path / "nodocker"; d.mkdir(exist_ok=True)
+    for p in os.environ["PATH"].split(":"):
+        if not os.path.isdir(p):
+            continue
+        for n in os.listdir(p):
+            if n not in names and not (d / n).exists():
+                (d / n).symlink_to(os.path.join(p, n))
+    return str(d)
+
+
+@pytest.mark.parametrize("mode", [[], ["--check"], ["--force"]])
+def test_no_docker_cli_says_so_instead_of_exiting_silently(env, mode):
+    t, home, e = env
+    conf(home)
+    e["PATH"] = path_without(t, "docker", "sudo")
+    rc, out = run([str(PP), *mode, "nyckel"], e)
+    assert rc == 1
+    assert "docker not found on PATH" in out, out
+
+
+def test_an_unreachable_daemon_says_so_instead_of_exiting_silently(env):
+    t, home, e = env
+    b = t / "bin"
+    (b / "docker").write_text("#!/bin/sh\nexit 1\n")             # the CLI is there; the daemon is not
+    e["PATH"] = f"{b}:{path_without(t, 'docker', 'sudo')}"
+    rc, out = run([str(PP), "nyckel"], e)
+    assert rc == 1
+    assert "cannot reach a docker daemon" in out, out
+
+
 def test_no_registry_configured_is_exit_2_and_ecr_is_refused(env):
     t, home, e = env
     rc, out = run([str(PP), "minion"], e)

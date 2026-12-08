@@ -130,7 +130,10 @@ usage() {
 DOCKER_CMD=""
 _docker() {
   if [[ -z "$DOCKER_CMD" ]]; then
-    if docker info >/dev/null 2>&1; then
+    if ! command -v docker >/dev/null 2>&1; then
+      echo "Error: docker not found on PATH (on a Mac over ssh: add \$HOME/.docker/bin)." >&2
+      exit 1
+    elif docker info >/dev/null 2>&1; then
       DOCKER_CMD="docker"
     elif sudo -n docker info >/dev/null 2>&1; then
       DOCKER_CMD="sudo"
