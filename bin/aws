@@ -56,10 +56,10 @@ fi
 # pruned, `docker run … minion` fell through to Docker Hub for a bare local tag
 # and failed with "pull access denied for minion … may require 'docker login'",
 # which reads as a registry-auth problem and sends you to `make` instead of to
-# your ~/.aws creds. primate-pull is a sibling of this shim (the repo's bin/, or
-# ~/.local/bin where setup symlinks that whole directory); it fetches its ECR
-# token from the public amazon/aws-cli image, so it does not need this shim and
-# there is no bootstrap cycle.
+# the fleet registry. primate-pull is a sibling of this shim (the repo's bin/, or
+# ~/.local/bin where setup symlinks that whole directory); it pulls from the
+# registry in registry.conf with its own robot credential (`primate-pull
+# --login`), so it does not need this shim or AWS and there is no bootstrap cycle.
 _TOOL="aws"
 _IMAGE="minion"
 
