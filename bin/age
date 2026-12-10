@@ -4,7 +4,7 @@
 #
 # age + sops are NEVER installed on a host or a Mac (no brew, ever) — they run
 # from the minimal `nyckel` image (Alpine + age + sops only). This shim:
-#   - pulls nyckel from ECR on first use (needs ~/.aws creds), like primate()
+#   - pulls nyckel from the fleet registry on first use (bin/primate-pull), like primate()
 #   - mounts ~/.config/sops/age read-only (identity for -d / -i)
 #   - mounts the enclosing git repo root (or cwd) at the same path
 #
