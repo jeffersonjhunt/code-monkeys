@@ -1,5 +1,13 @@
 # Changelog — sdlc
 
+## [1.4.1] - 2026-12-16
+
+- The settings block is read from a project's `AGENTS.md` as well as its `CLAUDE.md`. Projects that
+  keep their agent instructions only in `AGENTS.md` could not switch the coordination pattern on
+  without a second file. In each directory going upward, a `CLAUDE.md` with a block wins, then an
+  `AGENTS.md` with one; a `CLAUDE.md` without a block still ends the search, and an `AGENTS.md`
+  without one is passed over, so no existing project's settings change.
+
 ## [1.4.0] - 2026-12-16
 
 The coordination pattern, from a set of ten repositories run by one owner, a coordinating agent and

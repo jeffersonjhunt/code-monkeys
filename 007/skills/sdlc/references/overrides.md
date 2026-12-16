@@ -1,6 +1,6 @@
 # Project-level overrides
 
-The lifecycle ships with defaults. A project changes them from **its own `CLAUDE.md`** — the file
+The lifecycle ships with defaults. A project changes them from **its own `CLAUDE.md`** (or `AGENTS.md`) — the file
 agents already read first — inside a sentinel block, so the same text is both the human-readable
 policy and the machine-readable configuration. One location, so the rule and its enforcement cannot
 drift apart.
@@ -38,8 +38,10 @@ is the same class of bug as a check that examines nothing.
 ## Resolution order
 
 1. Skill defaults.
-2. The `<!-- sdlc:begin -->` block in the project's `CLAUDE.md` (searched upward from the working
-   directory, so a worktree finds the repo's file).
+2. The `<!-- sdlc:begin -->` block in the project's `CLAUDE.md`, or its `AGENTS.md` (searched
+   upward from the working directory, so a worktree finds the repo's file). In one directory a
+   `CLAUDE.md` with a block wins over an `AGENTS.md` with one; a `CLAUDE.md` without a block still
+   ends the search, and an `AGENTS.md` without one is passed over.
 3. Explicit flags on the command line.
 
 Later wins. `lifecycle.py status` prints which overrides were found and from which file, so an

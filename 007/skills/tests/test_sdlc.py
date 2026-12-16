@@ -1007,3 +1007,51 @@ def test_a_state_file_written_by_1_3_advances_to_release():
             assert adv(str(state), p, cwd=root).returncode == 0, p
         assert run(LIFECYCLE, "--state", str(state), "summary", cwd=root).returncode == 0
         assert run(LIFECYCLE, "--state", str(state), "status", cwd=root).returncode == 0
+
+
+# --- v1.4.1: the block is read from AGENTS.md too ---------------------------------------------
+
+
+def test_a_block_in_agents_md_is_read():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = str(root / "s.json")
+        (root / "AGENTS.md").write_text("# Rules\n\n" + TRACKER_BLOCK)
+        r = init_issue(state, root, issue=None)
+        assert r.returncode == 1 and "--issue" in r.stderr
+        out = json.loads(init_issue(state, root).stdout)
+        assert out["config"]["claude_md"].endswith("AGENTS.md")
+        assert out["config"]["merge_via"] == "pull-request"
+
+
+def test_claude_md_with_a_block_wins_over_agents_md():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = str(root / "s.json")
+        (root / "AGENTS.md").write_text(TRACKER_BLOCK)
+        (root / "CLAUDE.md").write_text(OVERRIDE_BLOCK)
+        out = json.loads(init(state, tier="trivial", cwd=root).stdout)
+        assert out["config"]["claude_md"].endswith("CLAUDE.md")
+        assert "verify" in out["required_phases"]
+
+
+def test_a_blockless_claude_md_does_not_hide_agents_md_beside_it():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = str(root / "s.json")
+        (root / "CLAUDE.md").write_text("# Notes, no block\n")
+        (root / "AGENTS.md").write_text(TRACKER_BLOCK)
+        r = init_issue(state, root, issue=None)
+        assert r.returncode == 1 and "--issue" in r.stderr
+
+
+def test_a_blockless_agents_md_does_not_stop_the_search():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        sub = root / "pkg"
+        sub.mkdir()
+        state = str(root / "s.json")
+        (root / "CLAUDE.md").write_text(OVERRIDE_BLOCK)
+        (sub / "AGENTS.md").write_text("# Package notes, no block\n")
+        out = json.loads(init(state, tier="trivial", cwd=sub).stdout)
+        assert "verify" in out["required_phases"]
