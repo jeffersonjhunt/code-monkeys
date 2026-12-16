@@ -7,8 +7,10 @@
   `issue close`, `card`, `pr new` and `pr show` (merged, and the merge commit `advance release`
   wants). Gitea through its API with its boards; GitHub through `gh`, without boards. Settings from
   the environment or a private `--env` file; the token is never printed, and is redacted if the
-  forge echoes it. A wrong label, milestone or column is refused before anything is filed. Standard
-  library only; tested against a fake Gitea.
+  forge echoes it; a token with a control character is refused. A wrong label, milestone or column
+  is refused before anything is filed. An issue filed or closed whose card could not be placed is
+  still reported, with exit 3, so it is not filed twice. Standard library only; tested against a
+  fake Gitea and a stand-in `gh`.
 
 ## [1.4.1] - 2026-12-16
 

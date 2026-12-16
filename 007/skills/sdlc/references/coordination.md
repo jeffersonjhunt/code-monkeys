@@ -131,15 +131,23 @@ until the owner has used it and accepted it. Work that ships nothing is not aske
 `scripts/forge.py` does the forge calls the coordinator makes many times a day, one way: file an
 issue (labels and milestone by name, the card put in a column), comment, close, move a card, open a
 pull request, and `pr show` for whether it is merged and by which commit, the `--merge-commit` that
-`advance release` asks for. JSON on stdout; exit 1 when the forge refuses, 2 when it is not set up.
+`advance release` asks for. JSON on stdout: exit 1 when the forge refuses or the input is wrong; 2
+when it is not set up, not supported or cannot be reached; 3 when an issue was filed or closed but
+its card could not be placed. The JSON then still names the issue, so it is not filed twice.
 
-- Gitea through its API, boards included; GitHub through `gh`, without boards.
+- Gitea through its API, boards included; GitHub through `gh`, without boards. On GitHub the
+  role's token goes to `gh` as `GH_TOKEN`; with none set, `gh` uses its own login.
 - Its settings come from the environment, or from a private file with `--env`: `FORGE_URL`,
   `FORGE_OWNER`, `FORGE_PROJECT` (the board), `FORGE_INSECURE=1` for a self-signed certificate, and
   the token in `FORGE_TOKEN` or the variable `--token-var` names, so each role keeps its own. None
-  of them belong in a repository: a host name is private too.
-- The token is never printed, and is cut out of an error if the forge echoes it back.
+  of them belong in a repository: a host name is private too. The `--env` file wins over a
+  variable already set, so a stale token in the shell can't stand in for the role named.
+- The token is never printed: it is cut out of every error, a token holding a control character is
+  refused before it is sent, and any unexpected failure is reported as JSON, not a traceback.
 - A wrong label, milestone or column is refused before anything is filed, naming what exists.
+  Labels are the repository's and its organisation's; milestones are the open ones.
+- A card is added to the board only when the forge says the issue is not on it; any other refusal
+  of the move is reported. `pr new` targets the repository's default branch unless `--base` says.
 
 ## What a project writes down
 

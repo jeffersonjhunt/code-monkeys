@@ -21,6 +21,8 @@ class FakeGitea:
         self.issues = {7: {"id": 107, "number": 7, "title": "old", "state": "open", "labels": [],
                            "assignees": [], "milestone": None, "html_url": "u/7"}}
         self.on_board = {107}
+        self.org_labels = None  # None: the owner is a user (404)
+        self.move_status = None  # force the move's answer, to test what is done with it
         self.cards = {}
         self.pulls = {
             3: {"number": 3, "title": "t", "state": "closed", "merged": True, "merge_commit_sha": "abc123",
@@ -48,7 +50,7 @@ class FakeGitea:
                 fake.calls.append((method, self.path, body, self.headers.get("Authorization")))
                 if self.headers.get("Authorization") != "token " + TOKEN:
                     return self._send(401, {"message": "token is required"})
-                code, obj = fake.route(method, self.path.split("?")[0], body)
+                code, obj = fake.route(method, self.path.split("?")[0], body, self.path.partition("?")[2])
                 self._send(code, obj)
 
             def do_GET(self):
@@ -64,12 +66,17 @@ class FakeGitea:
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def route(self, method, path, body):
+    def route(self, method, path, body, query=""):
         p = path.removeprefix("/api/v1")
         R = "/repos/acme/widget"
         B = "/orgs/acme/projects/1"
+        if method == "GET" and p == R:
+            return 200, {"name": "widget", "default_branch": "trunk"}
         if method == "GET" and p == R + "/labels":
             return 200, [{"id": 11, "name": "kind/bug"}, {"id": 12, "name": "area/web"}]
+        if method == "GET" and p == "/orgs/acme/labels" and self.org_labels is not None:
+            page = int(dict(x.split("=") for x in query.split("&")).get("page", "1"))
+            return 200, self.org_labels[(page - 1) * 50:page * 50]
         if method == "GET" and p == R + "/milestones":
             return 200, [{"id": 21, "title": "Widget 2.0"}]
         if method == "POST" and p == R + "/issues":
@@ -93,6 +100,8 @@ class FakeGitea:
             return 200, [{"id": 31, "title": "Next"}, {"id": 32, "title": "In progress"}, {"id": 33, "title": "Done"}]
         if method == "POST" and p.startswith(B + "/issues/") and p.endswith("/move"):
             iid = int(p.split("/")[-2])
+            if self.move_status:
+                return self.move_status, {"message": "forced"}
             if iid not in self.on_board:
                 return 404, {"message": "issue not in project"}
             self.cards[iid] = body["column_id"]
@@ -186,21 +195,8 @@ def test_issue_close_and_comment_and_pr_new():
         assert code == 0 and out["state"] == "closed" and f.cards[107] == 33
         code, out, _ = forge(f, "pr", "new", "widget", "--head", "feat/7-x", "--title", "t", "--body", "Closes #7")
         assert code == 0 and out["number"] == 9 and out["head"] == "feat/7-x"
+        assert [c for c in f.calls if c[1] == "/api/v1/repos/acme/widget/pulls"][0][2]["base"] == "trunk"
         os.unlink(t.name)
-    finally:
-        f.close()
-
-
-def test_the_token_is_never_printed():
-    f = FakeGitea()
-    try:
-        code, out, err = forge(f, "issue", "show", "widget", "99")
-        assert code == 1 and "404" in out["error"]
-        assert TOKEN not in json.dumps(out) + err
-        # a wrong token: refused, and neither token appears
-        code, out, err = forge(f, "issue", "show", "widget", "7", env_extra={"FORGE_TOKEN": TOKEN + "x"})
-        assert code == 1
-        assert TOKEN not in json.dumps(out) + err
     finally:
         f.close()
 
@@ -208,7 +204,7 @@ def test_the_token_is_never_printed():
 def test_an_echoed_token_is_redacted():
     f = FakeGitea()
     orig = f.route
-    f.route = lambda m, p, b: (403, {"message": "bad token " + TOKEN})
+    f.route = lambda m, p, b, q="": (403, {"message": "bad token " + TOKEN})
     try:
         code, out, err = forge(f, "issue", "show", "widget", "7")
         assert code == 1 and "<token>" in out["error"]
@@ -270,3 +266,130 @@ def test_a_wrong_column_files_nothing():
         assert code == 1 and f.issues[7]["state"] == "open"
     finally:
         f.close()
+
+
+# --- the review's findings (round 1) --------------------------------------------------------------
+
+
+def test_a_filed_issue_is_reported_even_when_its_card_fails():
+    f = FakeGitea()
+    f.move_status = 403
+    try:
+        code, out, _ = forge(f, "issue", "new", "widget", "--title", "x", "--column", "Next")
+        assert code == 3 and not out["ok"] and out["number"] == 8 and "403" in out["card_error"]
+        code, out, _ = forge(f, "issue", "close", "widget", "7", "--column", "Done")
+        assert code == 3 and out["number"] == 7 and out["state"] == "closed"
+    finally:
+        f.close()
+
+
+def test_only_not_on_the_board_falls_back_to_adding_the_card():
+    f = FakeGitea()
+    f.move_status = 500
+    try:
+        code, out, _ = forge(f, "card", "widget", "7", "Done")
+        assert code == 1 and "500" in out["error"]
+        assert not [c for c in f.calls if "/columns/" in c[1] and c[0] == "POST"], "no add after a 500"
+    finally:
+        f.close()
+
+
+def test_a_token_with_a_control_character_is_refused_unprinted():
+    f = FakeGitea()
+    try:
+        code, out, err = forge(f, "issue", "show", "widget", "7", token=TOKEN + "\n\x01")
+        assert code == 2 and "control character" in out["error"]
+        assert TOKEN not in json.dumps(out) + err and not f.calls
+        # a trailing newline alone (a file's line end) is only trimmed
+        code, out, _ = forge(f, "issue", "show", "widget", "7", token=TOKEN + "\r\n")
+        assert code == 0
+    finally:
+        f.close()
+
+
+def test_bad_inputs_give_json_not_a_traceback():
+    f = FakeGitea()
+    try:
+        code, out, err = forge(f, "issue", "comment", "widget", "7", "--body-file", "/nonexistent/x.md")
+        assert code == 1 and "body-file" in out["error"] and "Traceback" not in err
+        code, out, err = forge(f, "issue", "show", "widget", "7", env_extra={"FORGE_URL": "forge.example"})
+        assert code == 2 and "scheme" in out["error"] and "Traceback" not in err
+        code, out, err = forge(f, "issue", "show", "a/b/widget", "7")
+        assert code == 1 and "repository name" in out["error"]
+        f.route = lambda m, p, b, q="": (200, None)
+        orig = f.server.RequestHandlerClass._send
+        f.server.RequestHandlerClass._send = lambda self, code, obj=None: (
+            self.send_response(200), self.send_header("Content-Length", "15"), self.end_headers(),
+            self.wfile.write(b"<html>login</ht"))
+        code, out, err = forge(f, "issue", "show", "widget", "7")
+        f.server.RequestHandlerClass._send = orig
+        assert code == 1 and "not JSON" in out["error"] and "Traceback" not in err
+    finally:
+        f.close()
+
+
+def test_organisation_labels_and_every_page_are_searched():
+    f = FakeGitea()
+    f.org_labels = [{"id": 90 + n, "name": f"org/{n}"} for n in range(50)]  # one full page, then an empty one
+    try:
+        code, out, _ = forge(f, "issue", "new", "widget", "--title", "x", "--label", "org/49", "--label", "kind/bug")
+        post = [c for c in f.calls if c[0] == "POST" and c[1].endswith("/issues")][0]
+        assert post[2]["labels"] == [139, 11]
+        assert [c[1] for c in f.calls if c[1].startswith("/api/v1/orgs/acme/labels")][-1].endswith("page=2")
+    finally:
+        f.close()
+
+
+def test_the_env_file_wins_over_a_stale_variable():
+    f = FakeGitea()
+    try:
+        with tempfile.NamedTemporaryFile("w", delete=False) as e:
+            e.write(f"FORGE_TOKEN={TOKEN}  # the builder's\n")
+        code, out, _ = forge(f, "--env", e.name, "issue", "show", "widget", "7", token="stale-other-role")
+        assert code == 0, out
+        os.unlink(e.name)
+    finally:
+        f.close()
+
+
+FAKE_GH = """#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+open(os.environ["GH_LOG"], "a").write(json.dumps({"args": a, "token": os.environ.get("GH_TOKEN")}) + "\\n")
+if a[:2] == ["issue", "create"]:
+    print("https://github.com/acme/widget/issues/12")
+elif a[:2] == ["issue", "view"]:
+    print(json.dumps({"number": int(a[2]), "title": "t", "state": "OPEN", "labels": [{"name": "bug"}],
+                      "assignees": [], "milestone": None, "url": "u"}))
+elif a[:2] == ["pr", "view"]:
+    print(json.dumps({"number": int(a[2]), "title": "t", "state": "MERGED", "mergeCommit": {"oid": "f00"},
+                      "mergeable": "UNKNOWN", "headRefName": "feat/1-x", "headRefOid": "bar", "url": "u"}))
+else:
+    sys.exit("unexpected " + " ".join(a))
+"""
+
+
+def test_github_through_gh_with_the_role_token():
+    with tempfile.TemporaryDirectory() as d:
+        gh = Path(d, "gh")
+        gh.write_text(FAKE_GH)
+        gh.chmod(0o755)
+        log = Path(d, "log")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FORGE_", "GH_"))}
+        env.update({"PATH": d + os.pathsep + env["PATH"], "GH_LOG": str(log), "FORGE_OWNER": "acme",
+                    "ROLE_TOKEN": TOKEN})
+
+        def run(*a):
+            p = subprocess.run([sys.executable, FORGE, "--tracker", "github", "--token-var", "ROLE_TOKEN", *a],
+                               capture_output=True, text=True, env=env, cwd=d)
+            return p.returncode, json.loads(p.stdout)
+
+        code, out = run("issue", "new", "widget", "--title", "t", "--label", "bug")
+        assert code == 0 and out["number"] == 12 and out["state"] == "open"
+        code, out = run("pr", "show", "widget", "5")
+        assert code == 0 and out["merged"] and out["merge_commit"] == "f00" and out["mergeable"] is None
+        code, out = run("card", "widget", "5", "Done")
+        assert code == 2
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        assert calls[0]["args"][:4] == ["issue", "create", "-R", "acme/widget"]
+        assert all(c["token"] == TOKEN for c in calls)

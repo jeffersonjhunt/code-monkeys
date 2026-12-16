@@ -11,7 +11,7 @@ twice, a token echoed in an error). This script does them one way.
     forge.py issue comment REPO N (--body T | --body-file F)
     forge.py issue close REPO N [--column C]
     forge.py card REPO N COLUMN                       # Gitea boards only
-    forge.py pr new REPO --head B [--base main] --title T (--body T | --body-file F)
+    forge.py pr new REPO --head B [--base BR] --title T (--body T | --body-file F)
     forge.py pr show REPO N                            # merged? by which commit? mergeable?
 
 Settings (never in a repository; see references/coordination.md):
@@ -23,12 +23,18 @@ Settings (never in a repository; see references/coordination.md):
 --env FILE loads KEY=VALUE lines from a private file first (values are never printed).
 The tracker comes from the project's sdlc block (`tracker:`), or --tracker. GitHub goes through `gh`.
 
-JSON on stdout. Exit 0 = done, 1 = the forge refused or the input was wrong, 2 = not configured or not
-supported (a board on GitHub, GitLab).
+JSON on stdout. Exit 0 = done; 1 = the forge refused, or the input was wrong; 2 = not configured, not
+supported (a board on GitHub, GitLab) or the forge cannot be reached; 3 = the issue was filed or closed but
+its card was not placed: the JSON still names the issue, so do not file it again. A usage error (a missing
+argument) is argparse's: exit 2 with usage on stderr, no JSON.
+
+On GitHub the token is passed to `gh` as GH_TOKEN when one is set (FORGE_TOKEN or --token-var); otherwise
+`gh` uses its own login.
 """
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import shutil
@@ -44,14 +50,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sdlc_config  # noqa: E402
 
 
+# Every secret this run knows, cut out of anything it prints (see redact()).
+SECRETS: set[str] = set()
+
+
+def redact(text: str) -> str:
+    for secret in SECRETS:
+        text = text.replace(secret, "<token>")
+    return text
+
+
 class ForgeError(Exception):
-    def __init__(self, message: str, code: int = 1):
+    def __init__(self, message: str, code: int = 1, status: int | None = None):
         super().__init__(message)
         self.code = code
+        self.status = status  # the HTTP status, when the forge answered
+
+
+class CardError(Exception):
+    """The issue changed (filed or closed) but its card was not placed: report the issue anyway."""
+
+    def __init__(self, out: dict, error: str):
+        super().__init__(error)
+        self.out = out
 
 
 def load_env_file(path: str) -> None:
-    """KEY=VALUE lines into the environment; existing variables win. `export ` and quotes allowed."""
+    """KEY=VALUE lines into the environment. The file was named on purpose, so it wins over a variable
+    already set. `export ` and quotes allowed; ` #` after an unquoted value starts a comment."""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError as e:
@@ -66,12 +92,17 @@ def load_env_file(path: str) -> None:
         key, value = key.strip(), value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
             value = value[1:-1]
-        os.environ.setdefault(key, value)
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        os.environ[key] = value
 
 
 def body_of(args: argparse.Namespace) -> str:
     if getattr(args, "body_file", None):
-        return Path(args.body_file).read_text(encoding="utf-8")
+        try:
+            return Path(args.body_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise ForgeError(f"cannot read --body-file {args.body_file}: {getattr(e, 'strerror', None) or e}")
     return getattr(args, "body", None) or ""
 
 
@@ -99,17 +130,24 @@ class Gitea:
                 raw = r.read()
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:300]
-            raise ForgeError(self._redact(f"{method} {path}: HTTP {e.code} {detail}".strip()))
+            raise ForgeError(redact(f"{method} {path}: HTTP {e.code} {detail}".strip()), 1, e.code)
         except urllib.error.URLError as e:
-            raise ForgeError(self._redact(f"{method} {path}: {e.reason}"), 2)
-        return json.loads(raw) if raw.strip() else None
-
-    def _redact(self, text: str) -> str:
-        return text.replace(self.token, "<token>") if self.token else text
+            raise ForgeError(redact(f"{method} {path}: {e.reason}"), 2)
+        except (OSError, http.client.HTTPException) as e:  # a timeout after connecting, a dropped line
+            raise ForgeError(redact(f"{method} {path}: {type(e).__name__}: {e}"), 2)
+        if not raw.strip():
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise ForgeError(f"{method} {path}: the forge's answer is not JSON (a proxy or login page?)")
 
     def repo(self, name: str) -> str:
-        owner, _, repo = name.rpartition("/")
-        return f"/repos/{urllib.parse.quote(owner or self.owner)}/{urllib.parse.quote(repo)}"
+        owner, repo = split_repo(name, self.owner)
+        return f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}"
+
+    def default_branch(self, repo: str) -> str:
+        return self.call("GET", self.repo(repo))["default_branch"]
 
     # board
     def _board(self) -> str:
@@ -124,12 +162,18 @@ class Gitea:
                 return c["id"]
         raise ForgeError(f"no column {title!r} on the board; it has: {', '.join(c['title'] for c in cols)}")
 
+    # Gitea answers a move of an issue that is not on the board with 404 (or 422 on some versions):
+    # only then is the card added. Any other refusal is reported, not papered over by an add.
+    NOT_ON_BOARD = {404, 422}
+
     def place(self, issue_id: int, col: int) -> str:
         """Move the card to column `col`, adding it to the board if it is not there yet."""
         try:
             self.call("POST", f"{self._board()}/issues/{issue_id}/move", {"column_id": col})
             return "moved"
         except ForgeError as moved:
+            if moved.status not in self.NOT_ON_BOARD:
+                raise
             try:
                 self.call("POST", f"{self._board()}/columns/{col}/issues/{issue_id}")
                 return "added"
@@ -137,8 +181,26 @@ class Gitea:
                 raise ForgeError(f"could not move ({moved}) or add ({added}) the card")
 
     # issues
+    def _all(self, path: str) -> list:
+        """Every page of a list (Gitea caps a page, 50 by default)."""
+        items, page = [], 1
+        while True:
+            sep = "&" if "?" in path else "?"
+            got = self.call("GET", f"{path}{sep}limit=50&page={page}") or []
+            items += got
+            if len(got) < 50:
+                return items
+            page += 1
+
     def _ids(self, repo: str, kind: str, names: list[str]) -> list[int]:
-        items = self.call("GET", f"{self.repo(repo)}/{kind}?limit=100") or []
+        """Labels (the repo's and its organisation's) or open milestones, by name, case ignored."""
+        items = self._all(f"{self.repo(repo)}/{kind}")
+        if kind == "labels":
+            try:
+                items += self._all(f"/orgs/{urllib.parse.quote(split_repo(repo, self.owner)[0], safe='')}/labels")
+            except ForgeError as e:
+                if e.status != 404:  # 404: the owner is a user, with no organisation labels
+                    raise
         key = "name" if kind == "labels" else "title"
         by = {i[key].lower(): i["id"] for i in items}
         missing = [n for n in names if n.lower() not in by]
@@ -156,9 +218,15 @@ class Gitea:
             data["milestone"] = self._ids(repo, "milestones", [milestone])[0]
         col = self.column_id(column) if column else None  # checked before anything is filed
         i = self.call("POST", f"{self.repo(repo)}/issues", data)
-        out = self._issue(i)
-        if col is not None:
-            out["card"] = self.place(i["id"], col)
+        return self._with_card(self._issue(i), i["id"], col)
+
+    def _with_card(self, out: dict, issue_id: int, col: int | None) -> dict:
+        if col is None:
+            return out
+        try:
+            out["card"] = self.place(issue_id, col)
+        except ForgeError as e:
+            raise CardError(out, str(e))
         return out
 
     def issue_show(self, repo, number) -> dict:
@@ -171,10 +239,7 @@ class Gitea:
     def issue_close(self, repo, number, column) -> dict:
         col = self.column_id(column) if column else None
         i = self.call("PATCH", f"{self.repo(repo)}/issues/{number}", {"state": "closed"})
-        out = self._issue(i)
-        if col is not None:
-            out["card"] = self.place(i["id"], col)
-        return out
+        return self._with_card(self._issue(i), i["id"], col)
 
     def card(self, repo, number, column) -> dict:
         col = self.column_id(column)
@@ -195,6 +260,7 @@ class Gitea:
 
     # pull requests
     def pr_new(self, repo, head, base, title, body) -> dict:
+        base = base or self.default_branch(repo)
         p = self.call("POST", f"{self.repo(repo)}/pulls", {"head": head, "base": base, "title": title, "body": body})
         return self._pr(p)
 
@@ -220,25 +286,37 @@ class Gitea:
 
 
 class GitHub:
-    def __init__(self, owner: str | None):
+    def __init__(self, owner: str | None, token: str | None):
         if not shutil.which("gh"):
             raise ForgeError("tracker is github but `gh` is not installed", 2)
         self.owner = owner
+        self.env = dict(os.environ)
+        if token:  # the role's own token; otherwise gh's own login
+            self.env["GH_TOKEN"] = token
 
     def repo(self, name: str) -> str:
-        return name if "/" in name or not self.owner else f"{self.owner}/{name}"
+        if self.owner or "/" in name:
+            owner, repo = split_repo(name, self.owner)
+            return f"{owner}/{repo}"
+        return name
 
-    @staticmethod
-    def gh(*args: str) -> str:
-        p = subprocess.run(["gh", *args], capture_output=True, text=True)
+    def gh(self, *args: str) -> str:
+        p = subprocess.run(["gh", *args], capture_output=True, text=True, env=self.env)
         if p.returncode:
-            raise ForgeError(f"gh {args[0]} {args[1]}: {(p.stderr or p.stdout).strip()[:300]}")
+            raise ForgeError(redact(f"gh {args[0]} {args[1]}: {(p.stderr or p.stdout).strip()[:300]}"))
         return p.stdout
+
+    def json(self, *args: str):
+        out = self.gh(*args)
+        try:
+            return json.loads(out)
+        except ValueError:
+            raise ForgeError(f"gh {args[0]} {args[1]}: the answer is not JSON")
 
     FIELDS = "number,title,state,labels,assignees,milestone,url"
 
     def _issue(self, repo, number) -> dict:
-        i = json.loads(self.gh("issue", "view", str(number), "-R", self.repo(repo), "--json", self.FIELDS))
+        i = self.json("issue", "view", str(number), "-R", self.repo(repo), "--json", self.FIELDS)
         return {
             "number": i["number"], "title": i["title"], "state": i["state"].lower(),
             "labels": [l["name"] for l in i.get("labels") or []],
@@ -276,13 +354,15 @@ class GitHub:
         raise ForgeError("boards on GitHub are not supported by forge.py; move the card in the project", 2)
 
     def pr_new(self, repo, head, base, title, body) -> dict:
-        url = self.gh("pr", "create", "-R", self.repo(repo), "--head", head, "--base", base,
-                      "--title", title, "--body", body).strip().splitlines()[-1]
+        args = ["pr", "create", "-R", self.repo(repo), "--head", head, "--title", title, "--body", body]
+        if base:  # else gh uses the repository's default branch
+            args += ["--base", base]
+        url = self.gh(*args).strip().splitlines()[-1]
         return self.pr_show(repo, url.rsplit("/", 1)[-1])
 
     def pr_show(self, repo, number) -> dict:
-        p = json.loads(self.gh("pr", "view", str(number), "-R", self.repo(repo), "--json",
-                               "number,title,state,mergeCommit,mergeable,headRefName,headRefOid,url"))
+        p = self.json("pr", "view", str(number), "-R", self.repo(repo), "--json",
+                      "number,title,state,mergeCommit,mergeable,headRefName,headRefOid,url")
         merged = p["state"] == "MERGED"
         return {
             "number": p["number"], "title": p["title"], "state": p["state"].lower(), "merged": merged,
@@ -295,20 +375,44 @@ class GitHub:
 # --- wiring ---------------------------------------------------------------------------------------
 
 
+def split_repo(name: str, default_owner: str | None) -> tuple[str, str]:
+    """`repo` or `owner/repo`; anything else is refused rather than turned into a strange path."""
+    parts = name.split("/")
+    if len(parts) == 1 and parts[0] and default_owner:
+        return default_owner, parts[0]
+    if len(parts) == 2 and all(parts):
+        return parts[0], parts[1]
+    raise ForgeError(f"not a repository name: {name!r} (give repo or owner/repo)")
+
+
+def role_token(args: argparse.Namespace) -> str | None:
+    var = args.token_var or "FORGE_TOKEN"
+    token = os.environ.get(var)
+    if token is None:
+        return None
+    token = token.strip()  # a trailing newline or CR from the file it came from
+    if not token or any(ord(c) < 0x20 or ord(c) == 0x7F for c in token):
+        raise ForgeError(f"{var} is empty or holds a control character; not used", 2)
+    SECRETS.add(token)
+    return token
+
+
 def make_forge(args: argparse.Namespace):
     tracker = args.tracker or sdlc_config.load().get("tracker", "none")
     if tracker == "gitea":
         url = os.environ.get("FORGE_URL")
-        token = os.environ.get(args.token_var or "FORGE_TOKEN")
+        token = role_token(args)
         owner = os.environ.get("FORGE_OWNER")
         missing = [n for n, v in (("FORGE_URL", url), (args.token_var or "FORGE_TOKEN", token),
                                   ("FORGE_OWNER", owner)) if not v]
         if missing:
             raise ForgeError(f"not configured: set {', '.join(missing)} (or give --env FILE)", 2)
+        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+            raise ForgeError("FORGE_URL needs its scheme, like https://forge.example", 2)
         return Gitea(url, token, owner, os.environ.get("FORGE_PROJECT"),
                      os.environ.get("FORGE_INSECURE") == "1")
     if tracker == "github":
-        return GitHub(os.environ.get("FORGE_OWNER"))
+        return GitHub(os.environ.get("FORGE_OWNER"), role_token(args))
     raise ForgeError(f"tracker {tracker!r} is not supported (gitea, github); set it in the sdlc block "
                      "or give --tracker", 2)
 
@@ -336,7 +440,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("card"); p.add_argument("repo"); p.add_argument("number", type=int); p.add_argument("column")
     pr = sub.add_parser("pr").add_subparsers(dest="action", required=True)
     p = pr.add_parser("new"); p.add_argument("repo"); p.add_argument("--head", required=True)
-    p.add_argument("--base", default="main"); p.add_argument("--title", required=True); with_body(p, True)
+    p.add_argument("--base", help="default: the repository's default branch")
+    p.add_argument("--title", required=True); with_body(p, True)
     p = pr.add_parser("show"); p.add_argument("repo"); p.add_argument("number", type=int)
 
     args = ap.parse_args(argv)
@@ -358,9 +463,15 @@ def main(argv: list[str] | None = None) -> int:
             out = f.pr_new(args.repo, args.head, args.base, args.title, body_of(args))
         else:
             out = f.pr_show(args.repo, args.number)
+    except CardError as e:
+        print(json.dumps({"ok": False, **e.out, "card_error": redact(str(e))}, indent=2))
+        return 3
     except ForgeError as e:
-        print(json.dumps({"ok": False, "error": str(e)}))
+        print(json.dumps({"ok": False, "error": redact(str(e))}))
         return e.code
+    except Exception as e:  # noqa: BLE001 — the last word: JSON, never a traceback that could carry a secret
+        print(json.dumps({"ok": False, "error": redact(f"unexpected {type(e).__name__}: {e}")}))
+        return 1
     print(json.dumps({"ok": True, **out}, indent=2))
     return 0
 
