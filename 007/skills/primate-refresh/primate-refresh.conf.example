@@ -31,6 +31,11 @@ CPU_ARM64_HOST=arm-builder.example
 #GPU_AMD64_BUILD_ARGS="--build-arg MAX_JOBS=6 --build-arg NVCC_THREADS=6"
 #GPU_ARM64_BUILD_ARGS=""
 
+# Upstream-version pins per leg (primates/resolve-versions.py), space-separated NAME=VERSION. Unset = latest stable.
+# Pin both GPU legs alike, or the two arches straddle a release and no <name>:<version> tag is published.
+#GPU_AMD64_PINS="LLAMA_CPP_VERSION=v1.1.1"
+#GPU_ARM64_PINS="LLAMA_CPP_VERSION=v1.1.1"
+
 # Free memory (MemAvailable, GiB) a GPU leg's host must have before preflight passes.
 #GPU_AMD64_MIN_MEM_GIB=20
 #GPU_ARM64_MIN_MEM_GIB=90
