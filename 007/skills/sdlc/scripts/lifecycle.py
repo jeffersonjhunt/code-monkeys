@@ -7,6 +7,10 @@ visible decision rather than a silent omission.
 Two choices at `init`: the TIER says which phases apply, the CLASS (content / behaviour / interface /
 release) says how much testing and review happens inside them.
 
+With a tracker (`tracker:` in the sdlc block, references/coordination.md) the lifecycle also carries
+its issue, its pull request, the merge commit and the owner's acceptance, and refuses to go on
+without them where they are due.
+
 Exit 0 = ok, 1 = refused or user error, 2 = missing state.
 """
 from __future__ import annotations
@@ -128,6 +132,33 @@ def cmd_init(args: argparse.Namespace) -> int:
     if args.tier == "campaign" and cfg.CAMPAIGN_REQUIRES_SURVEY:
         required = ["survey"] + required
 
+    # The coordination pattern: with a tracker, every piece of work is an issue first. A lifecycle
+    # with no issue is work nobody can see on the board, which is what the tracker is for.
+    issue = (args.issue or "").strip()
+    if conf["tracker"] != "none" and not issue:
+        print(
+            f"lifecycle: this project tracks work in {conf['tracker']} (tracker: in the sdlc "
+            f"block), so a lifecycle names its issue: --issue <number or repo#number>.\n"
+            f"  File the issue first if there is none.",
+            file=sys.stderr,
+        )
+        return 1
+    # Acceptance applies to what ships to users: a lifecycle that deploys. Under a release train an
+    # ordinary change does not deploy, and the release that carries it is the one accepted.
+    needs_acceptance = conf["acceptance"] == "required" and "deploy" in required
+    # The pull request is recorded at land and the merge at release; a lifecycle without one of them
+    # would finish without ever recording what the project requires. Reported, not refused: the
+    # project chose the phases, and the conflict is in its settings.
+    if conf["merge_via"] == "pull-request":
+        for phase, what in (("land", "the pull request (--pr)"),
+                            ("release", "the merge commit (--merge-commit)")):
+            if phase not in required:
+                problems.append(f"merge.via: pull-request records {what} at {phase!r}, which "
+                                f"this lifecycle skips — it will finish without it")
+    if needs_acceptance and "release" not in required:
+        problems.append("release.acceptance: required is checked at 'release', which this "
+                        "lifecycle skips — it will finish without the owner's acceptance")
+
     state = {
         "task": args.task,
         "tier": args.tier,
@@ -135,6 +166,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         "class_why": class_why,
         "dial": cfg.CLASSES[klass],
         "why": args.why,
+        "issue": issue,
+        "needs_acceptance": needs_acceptance,
         "required_phases": required,
         "completed": [],
         "evidence": {},
@@ -146,6 +179,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             "merge_by": conf["merge_by"],
             "require_negative": conf["require_negative"],
             "release_model": release_model,
+            "tracker": conf["tracker"],
+            "merge_via": conf["merge_via"],
+            "acceptance": conf["acceptance"],
+            "roles": conf["roles"],
         },
     }
     save_state(Path(args.state), state)
@@ -187,6 +224,44 @@ def cmd_advance(args: argparse.Namespace) -> int:
         print("lifecycle: --evidence must not be empty", file=sys.stderr)
         return 1
 
+    # The coordination flags each belong to one phase; given anywhere else they would be recorded
+    # against the wrong step, so they are refused rather than quietly kept.
+    pr = (args.pr or "").strip()
+    merge_commit = (args.merge_commit or "").strip()
+    accepted = (args.accepted or "").strip()
+    # --accepted is the exception: the owner accepts whenever they have used the build (a build of
+    # main before a train's release is prepared, or the branch's running build), so it is recorded
+    # at whatever phase that happens; `release` only checks that it has been.
+    for flag, value, home in (("--pr", pr, "land"), ("--merge-commit", merge_commit, "release")):
+        if value and phase != home:
+            print(f"lifecycle: {flag} only applies to the {home} phase", file=sys.stderr)
+            return 1
+    # State written before 1.4 has none of these settings: it behaves as it did.
+    via_pr = state["config"].get("merge_via", "direct") == "pull-request"
+    if phase == "land" and via_pr and not pr:
+        print(
+            "lifecycle: refusing land — this project merges by pull request (merge.via).\n"
+            "  Push the branch, open the pull request (it closes the issue), and record it: --pr <number>.",
+            file=sys.stderr,
+        )
+        return 1
+    if phase == "release":
+        if state.get("needs_acceptance") and not (accepted or state.get("accepted")):
+            print(
+                "lifecycle: refusing release — the owner has not accepted it (release.acceptance).\n"
+                "  Put the build in front of the owner, then record their words and the date, on\n"
+                "  any phase: --accepted \"<the owner's words>, <date>\".",
+                file=sys.stderr,
+            )
+            return 1
+        if via_pr and not merge_commit:
+            print(
+                "lifecycle: refusing release — the owner merges the pull request (merge.via).\n"
+                "  Once it is merged, check the branch is in main and record it: --merge-commit <sha>.",
+                file=sys.stderr,
+            )
+            return 1
+
     # The verify phase is the one that fails silently, so its evidence must at least CLAIM a negative
     # test. This checks that the claim was made and attributed, not that it is true — but an absent
     # claim is caught, and a false one is attributable.
@@ -221,6 +296,12 @@ def cmd_advance(args: argparse.Namespace) -> int:
     state["evidence"][phase] = {"text": args.evidence, "at": now()}
     if phase == "verify" and getattr(args, "no_new_guard", False):
         state["evidence"][phase]["no_new_guard"] = True
+    if pr:
+        state["pr"] = pr
+    if merge_commit:
+        state["merge_commit"] = merge_commit
+    if accepted:
+        state["accepted"] = {"words": accepted, "at": now()}
     save_state(path, state)
     remaining = [p for p in required if p not in state["completed"]]
     print(
@@ -250,6 +331,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         "remaining": remaining,
         "done": not remaining,
         "merge_by": state["config"].get("merge_by", "host"),
+        "tracker": state["config"].get("tracker", "none"),
+        "merge_via": state["config"].get("merge_via", "direct"),
+        "issue": state.get("issue", ""),
+        "pr": state.get("pr", ""),
+        "merge_commit": state.get("merge_commit", ""),
+        "needs_acceptance": bool(state.get("needs_acceptance")),
+        "accepted": state.get("accepted"),
         "overrides_from": state["config"].get("claude_md"),
         "overrides": state["config"].get("overrides", {}),
         "override_problems": state["config"].get("override_problems", []),
@@ -271,6 +359,14 @@ def cmd_summary(args: argparse.Namespace) -> int:
     print(f"class: {klass}" + (f"  ({class_why})" if class_why else ""))
     print(f"  testing: {dial['testing']}")
     print(f"  review:  {dial['review']}")
+    parts = [f"{label}: {state[key]}" for key, label in
+             (("issue", "issue"), ("pr", "pull request"), ("merge_commit", "merged"))
+             if state.get(key)]
+    if parts:
+        print("  ".join(parts))
+    if state.get("needs_acceptance"):
+        acc = state.get("accepted")
+        print("acceptance: " + (f"{acc['words']}" if acc else "due before release — the owner uses it first"))
     for p in required:
         done = p in state["completed"]
         mark = "x" if done else " "
@@ -280,6 +376,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
             ev += "  [no new guard — negative test waived]"
         print(f"  [{mark}] {p}{': ' + ev if ev else ''}")
     host_merges = state["config"].get("merge_by", "host") == "host"
+    via_pr = state["config"].get("merge_via", "direct") == "pull-request"
     if remaining:
         print(f"INCOMPLETE — remaining: {', '.join(remaining)}")
         # Name the NEXT thing, not just the set. "release" outstanding after a clean observe is a
@@ -299,10 +396,18 @@ def cmd_summary(args: argparse.Namespace) -> int:
             else:
                 done_so_far = ("Not deployed by this lifecycle (nothing to deploy, or a later "
                                "release carries it).")
-            print(done_so_far + " The merge is the remaining step"
-                  + (" — the host makes that call." if host_merges else "."))
+            if state.get("needs_acceptance") and not state.get("accepted"):
+                done_so_far += " The owner's acceptance comes first."
+            if via_pr:
+                print(done_so_far + " The owner merges the pull request; then record the merge "
+                      "commit.")
+            else:
+                print(done_so_far + " The merge is the remaining step"
+                      + (" — the host makes that call." if host_merges else "."))
         elif nxt in ("deploy", "observe"):
             print("Not proven on real hardware yet. Deploy the BRANCH sha and observe before merging.")
+        elif via_pr:
+            print("Do not merge. Push the branch, open the pull request and report.")
         elif host_merges:
             print("Do not merge. Push the branch and report.")
         return 1
@@ -336,6 +441,11 @@ def main() -> int:
     )
     p.add_argument("--task", required=True, help="what you are doing")
     p.add_argument("--why", required=True, help="why that tier is the right one")
+    p.add_argument(
+        "--issue",
+        default="",
+        help="the tracker's issue for this work (required when the sdlc block sets tracker)",
+    )
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("advance", help="record a completed phase")
@@ -345,6 +455,18 @@ def main() -> int:
         "--no-new-guard",
         action="store_true",
         help="verify only: this change added no guard test, so there is no check to prove can fail",
+    )
+    p.add_argument("--pr", default="", help="land only: the pull request opened for the branch")
+    p.add_argument(
+        "--merge-commit",
+        default="",
+        help="release only: the merge commit on main, once the owner has merged the pull request",
+    )
+    p.add_argument(
+        "--accepted",
+        default="",
+        help="any phase: the owner's acceptance, in their words, with the date (release needs it "
+             "when release.acceptance is required and the lifecycle deploys)",
     )
     p.set_defaults(func=cmd_advance)
 

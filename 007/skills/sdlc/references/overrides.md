@@ -29,6 +29,10 @@ is the same class of bug as a check that examines nothing.
 | `phases.<phase>` | `required` / `optional` / `skip` | force a phase on or off for every tier |
 | `release.merge_by` | `host` / `agent` | who merges, in the final `release` phase. Defaults to `host`. `land.merge_by` is still accepted as an alias — `land` stopped meaning "merge" when release became its own phase, and renaming outright would have silently un-configured projects using the old name |
 | `verify.require_negative` | `true` / `false` | whether `verify` evidence must mention a negative test. Only ever asked of `behaviour` and `interface` classes, and waived per change by `advance verify --no-new-guard` |
+| `tracker` | `gitea` / `github` / `gitlab` / `none` | where the work is tracked. Anything but `none` switches on the coordination pattern ([`coordination.md`](coordination.md)): `init` needs `--issue`, and the two keys below default to `pull-request` and `required`. Defaults to `none`: a project without it works as before |
+| `merge.via` | `pull-request` / `direct` | how a change reaches `main`. `pull-request`: the agent opens one and the owner merges it (`land` needs `--pr`, `release` needs `--merge-commit`). `direct`: the agent merges on the owner's word, as the Git section says. Defaults to `pull-request` with a tracker, `direct` without |
+| `release.acceptance` | `required` / `none` | whether the owner uses and accepts what ships to users before it is released: a lifecycle that deploys needs `--accepted` at `release`. Defaults to `required` with a tracker, `none` without |
+| `roles.coordinator`, `roles.builder` | an account name | the forge accounts the coordinating agent and the builders work as. Recorded in the state and shown by `status`; never the owner's account |
 | `release.model` | `branch` / `train` | `branch` (default): each change is deployed from its branch and observed before it merges. `train`: an ordinary change drops `deploy` and `observe` and merges on the owner's word after verify and review; a `release`-class lifecycle later carries the batch through deploy and observe. `train` is applied after the `tiers.<tier>.phases` lists, so it removes `deploy` and `observe` even from a list that names them; only an explicit `phases.deploy: required` or `phases.observe: required` keeps one, and that is reported as a conflict. See [`release.md`](release.md) |
 
 ## Resolution order
@@ -43,7 +47,8 @@ override that is not being applied is visible rather than mysterious.
 
 ## Deliberately not overridable
 
-`release.merge_by: agent` is honoured, but **never `main` as a working branch**, **never a deployment
+`merge.via: direct` and `release.acceptance: none` turn parts of the coordination pattern down for a
+project that has a tracker but no protected `main`, or nothing a user tries. `release.merge_by: agent` is honoured, but **never `main` as a working branch**, **never a deployment
 artifact as a workspace**, and **never merging before the candidate has been deployed and observed**
 where those phases apply. Those are not policy knobs; a project that needs to violate them has a
 different problem to solve.

@@ -103,7 +103,21 @@ KNOWN_KEYS = {
     #         (class `release`) carries a batch of them through deploy and observe. See
     #         references/release.md.
     "release.model": {"branch", "train"},
+    # The coordination pattern (references/coordination.md) switches on with `tracker`: every piece
+    # of work is an issue there, branches name it and pull requests close it.
+    "tracker": {"gitea", "github", "gitlab", "none"},
+    # pull-request: the agent opens a pull request and the owner merges it (main is protected).
+    # direct:       the agent merges on the owner's word (the Git section's recipe).
+    # Unset, it follows `tracker`: pull-request with one, direct without — so a project that sets
+    # neither behaves as before.
+    "merge.via": {"pull-request", "direct"},
+    # required: a lifecycle that ships to users (one that deploys) is used and accepted by the owner
+    # before it is released. Unset, it follows `tracker` too: required with one, none without.
+    "release.acceptance": {"required", "none"},
 }
+
+# Keys whose value is free text (an account name), checked only for being non-empty.
+FREE_KEYS = {"roles.coordinator", "roles.builder"}
 
 
 def find_claude_md(start: Path | None = None) -> Path | None:
@@ -174,8 +188,12 @@ def parse_overrides(path: Path | None) -> tuple[dict[str, str], list[str]]:
                 f"{key}={value!r} is not one of {sorted(KNOWN_KEYS[key])}"
             )
             continue
+        if key in FREE_KEYS and not value:
+            problems.append(f"{key} needs a value (an account name)")
+            continue
         if not (
             key in KNOWN_KEYS
+            or key in FREE_KEYS
             or key.startswith("tiers.")
             or key.startswith("phases.")
         ):
@@ -214,16 +232,45 @@ def load(start: Path | None = None) -> dict:
     """Everything a caller needs: tiers, overrides, where they came from, and any problems."""
     claude = find_claude_md(start)
     overrides, problems = parse_overrides(claude)
+    coord = coordination(overrides)
+    merge_by = overrides.get("release.merge_by", overrides.get("land.merge_by", "host"))
+    # An agent cannot merge a pull request into a protected main that only the owner merges. The
+    # pull request is the more specific statement (and the one the forge enforces), so it wins —
+    # and the contradiction is reported rather than settled silently.
+    if merge_by == "agent" and coord["merge_via"] == "pull-request":
+        problems.append(
+            "release.merge_by: agent contradicts merge.via: pull-request (set or implied by "
+            "tracker) — the owner merges pull requests; remove one of the two"
+        )
+        merge_by = "host"
     return {
         "claude_md": str(claude) if claude else None,
         "overrides": overrides,
         "override_problems": problems,
         "tiers": resolve_tiers(overrides),
-        "merge_by": overrides.get(
-            "release.merge_by", overrides.get("land.merge_by", "host")
-        ),
+        "merge_by": merge_by,
         "require_negative": overrides.get("verify.require_negative", "true") == "true",
         "release_model": overrides.get("release.model", "branch"),
+        **coord,
+    }
+
+
+def coordination(overrides: dict[str, str]) -> dict:
+    """The coordination settings: explicit keys first, else what `tracker` implies.
+
+    Without a tracker every default is the pre-1.4 behaviour, so a project that sets none of these
+    keys is unchanged.
+    """
+    tracker = overrides.get("tracker", "none")
+    on = tracker != "none"
+    return {
+        "tracker": tracker,
+        "merge_via": overrides.get("merge.via", "pull-request" if on else "direct"),
+        "acceptance": overrides.get("release.acceptance", "required" if on else "none"),
+        "roles": {
+            "coordinator": overrides.get("roles.coordinator", ""),
+            "builder": overrides.get("roles.builder", ""),
+        },
     }
 
 

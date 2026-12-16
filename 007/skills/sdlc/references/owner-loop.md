@@ -9,7 +9,8 @@ How decisions flow between an agent and the one person who owns the work.
 2. **Expect shorthand.** "As recommended", "1 yes, 2 b". Design the questions so shorthand is
    unambiguous.
 3. **Record the answers verbatim**, with the date, at the end of the plan file and in memory, before
-   building. Anyone you delegate to reads the plan *with* its answers.
+   building. With a tracker, on the issue instead: `The owner, <date>: "<their words>"`. Anyone you
+   delegate to reads the plan *with* its answers.
 4. **Build → review → triage → fix → merge**, each gated on the owner's word where it changes shared
    state.
 
