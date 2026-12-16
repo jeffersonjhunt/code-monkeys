@@ -10,7 +10,8 @@ names of the steps matter more than the tools.
    the steps below, the owner uses a build of what the release carries — from `main`, with a
    pre-release version and its own build number, and a short list of what to try — and says it is
    accepted. What they find is fixed on `main` and a new build goes out. Nothing below starts until
-   then. See [`coordination.md`](coordination.md#acceptance-first).
+   then. (That is the train's order. In the branch model the change is not on `main` until it
+   merges, so the owner uses the branch's build at step 7, and accepts it before step 9.) See [`coordination.md`](coordination.md#acceptance-first).
 1. **Decisions file first.** One page: the source sha, which test tier and why, what assets change,
    the rollback target, what happens at production. The owner approves this, not a conversation.
 2. **The tier.** Quick, unless core code changed since the last slow tier (see `testing.md`).

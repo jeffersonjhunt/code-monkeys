@@ -27,8 +27,8 @@ Projects override it in their own `CLAUDE.md` — see [`references/overrides.md`
 **With a tracker** (`tracker: gitea|github|gitlab` in the project's sdlc block) the work is run as
 [`references/coordination.md`](references/coordination.md) says: every piece of work is an issue on
 a board, each agent role works as its own forge account, branches name their issue, the owner merges
-pull requests into a protected `main`, and nothing a user sees is released before the owner has
-used and accepted it. Without one, everything below works as it always has.
+pull requests into a protected `main`, and nothing that ships to users is released before the owner
+has used and accepted it. Without one, everything below works as it always has.
 
 ## Start here
 
@@ -138,9 +138,12 @@ specific failure the change was supposed to prevent.
 
 **10 Release** — *now* merge, on the evidence from 8 and 9. **The host merges**, and only on their
 word. With `merge.via: pull-request` the owner merges the pull request themself; you check the branch
-is in `main` and record the merge commit. With `release.acceptance: required`, anything that ships
-to users is first used and **accepted by the owner** — a build from `main`, with its own pre-release
-version and build number, and a list of what to try ([`coordination.md`](references/coordination.md#acceptance-first)). If observation went badly the alternative is redeploying the previous digest and fixing the
+is in `main` and record the merge commit. With `release.acceptance: required`, a lifecycle that
+deploys is first used and **accepted by the owner**: under a release train, a build of `main` before
+the release is prepared; otherwise the branch's build, once deployed. Each carries its own
+pre-release version and build number, and goes with a list of what to try. Record it with
+`--accepted` on whichever phase it happens
+([`coordination.md`](references/coordination.md#acceptance-first)). If observation went badly the alternative is redeploying the previous digest and fixing the
 branch — no merge to unwind.
 
 > Merging before deploying inverts this: it makes main a promise rather than a record, and throws
@@ -286,7 +289,8 @@ python scripts/lifecycle.py advance release --evidence "observed healthy on mine
 python scripts/lifecycle.py status
 python scripts/lifecycle.py summary
 
-# with a tracker: the issue at init, the pull request at land, the merge (and acceptance) at release
+# with a tracker: the issue at init, the pull request at land, the merge at release; the owner's
+# acceptance on whichever phase they give it (release refuses to go on without it)
 python scripts/lifecycle.py init --tier standard --task "add X" --why "one service" --issue 123
 python scripts/lifecycle.py advance land --evidence "pushed feat/123-x" --pr 124
 python scripts/lifecycle.py advance release --evidence "merged by the owner" --merge-commit 3f2a9c1 \
@@ -298,8 +302,8 @@ python scripts/lifecycle.py advance release --evidence "merged by the owner" --m
 `undeployed` tier, or an ordinary change under `release.model: train`, does not). `--evidence` is a free-text claim about what was actually done; it is recorded, not
 validated — the point is that the claim exists and is attributable. With a tracker, `init` needs
 `--issue`; with `merge.via: pull-request`, `land` needs `--pr` and `release` needs `--merge-commit`;
-with `release.acceptance: required`, a lifecycle that deploys needs `--accepted` at `release`. Each
-flag is refused on any other phase. For `behaviour` and `interface`
+with `release.acceptance: required`, a lifecycle that deploys needs `--accepted` by `release` (given
+on any phase). `--pr` and `--merge-commit` are refused on any other phase. For `behaviour` and `interface`
 classes, `verify` evidence must mention a negative test or be given with `--no-new-guard`; the
 waiver is recorded and shown by `summary` and `status` (`verify_no_new_guard`), so a waived check
 never reads like one that ran.

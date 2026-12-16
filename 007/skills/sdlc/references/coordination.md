@@ -82,14 +82,17 @@ verifies their work and brings it to the owner. Builders build.
 
 ## Acceptance first
 
-`release.acceptance: required` (the default with a tracker): nothing a user sees is released until
-the owner has used it and accepted it.
+`release.acceptance: required` (the default with a tracker): nothing that ships to users (a
+lifecycle that deploys, or under a release train the release that carries the changes) is released
+until the owner has used it and accepted it. Work that ships nothing is not asked.
 
 - **Early, for anything new a user sees:** a new program, or a big change to one, goes to the owner
   at its first usable milestone, before later milestones are built on it. Mockups first for a new
   interactive interface: the owner picks from screens before anything is built.
-- **The release's acceptance build:** when everything for a release is on `main`, a build of it, as
-  it is, goes to the owner with a short list of what to try. The coordinator runs it first, the way
+- **The release's acceptance build:** under a release train (`release.model: train`), when
+  everything for a release is on `main`, a build of `main`, as it is, goes to the owner with a short
+  list of what to try. In the branch model a change reaches `main` only when it merges, so the
+  build the owner uses is the branch's, once deployed. The coordinator runs it first, the way
   a user would (the real app, real input), so the owner's time goes on using it, not on finding what
   a test would.
 - **What the owner finds is fixed on `main`** by ordinary branches, and a new acceptance build goes
@@ -100,8 +103,10 @@ the owner has used it and accepted it.
   gets its own build number, raised by a one-line change just before it is built. Two builds with one
   name are the same build. The release drops "beta" and takes the next number. Where a platform
   wants a numeric version (an app store), keep it numeric and put the pre-release label beside it.
-- In the lifecycle: a lifecycle that deploys records the acceptance at `release`
-  (`--accepted "<the owner's words>, <date>"`), and `release` is refused without it.
+- In the lifecycle: the acceptance is recorded on whichever phase the owner gives it
+  (`--accepted "<the owner's words>, <date>"`): for a train's release lifecycle, before its
+  preparing work lands; in the branch model, at or after `observe`. `release` is refused without
+  it.
 
 ## Repositories that depend on each other
 

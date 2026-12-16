@@ -18,8 +18,10 @@ block; a project without it works exactly as before.
 - **`lifecycle.py`** records the issue, the pull request, the merge commit and the owner's
   acceptance. With a tracker `init` needs `--issue`; with `merge.via: pull-request`, `land` needs
   `--pr` and `release` needs `--merge-commit`; with acceptance required, a lifecycle that deploys
-  needs `--accepted` at `release` (under a release train, the release lifecycle, not each change).
-  Each flag is refused on any other phase. `status` and `summary` show them, and `summary` names the
+  needs `--accepted` by `release` (under a release train, the release lifecycle, not each change),
+  given on whichever phase the owner accepts. `--pr` and `--merge-commit` are refused on any other
+  phase. `release.merge_by: agent` with pull requests, and skipping the phase that records the pull
+  request, the merge or the acceptance, are reported as override problems. `status` and `summary` show them, and `summary` names the
   owner's merge and acceptance as the next step when they are.
 - `SKILL.md`: the plan goes on the issue with a tracker; land opens the pull request; the Git
   section's own merge applies only under `merge.via: direct`; the report ends with the approval

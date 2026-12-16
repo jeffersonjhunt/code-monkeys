@@ -898,8 +898,8 @@ def test_coordination_flags_are_refused_outside_their_phase():
         assert r.returncode == 1 and "land" in r.stderr
         r = adv(state, "intake", "--merge-commit", "abc", cwd=root)
         assert r.returncode == 1 and "release" in r.stderr
-        r = adv(state, "intake", "--accepted", "yes", cwd=root)
-        assert r.returncode == 1 and "release" in r.stderr
+        # --accepted is the exception (review F1): recorded on whatever phase the owner gives it.
+        assert adv(state, "intake", "--accepted", "yes", cwd=root).returncode == 0
 
 
 def test_bad_coordination_values_are_reported_not_applied():
@@ -924,3 +924,86 @@ def test_release_train_acceptance_falls_on_the_release_not_each_change():
         r = run(LIFECYCLE, "--state", state, "init", "--tier", "standard", "--class", "release",
                 "--class-why", "the batch", "--task", "t", "--why", "w", "--issue", "9", cwd=root)
         assert json.loads(r.stdout)["needs_acceptance"] is True
+
+
+# --- v1.4.0 review round 1 fixes ------------------------------------------------------
+
+
+def test_acceptance_is_recorded_on_any_phase_and_release_only_checks_it():
+    """F1: the owner accepts when they have used the build, not at the merge."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = str(root / "s.json")
+        (root / "CLAUDE.md").write_text(TRACKER_BLOCK)
+        out = json.loads(init_issue(state, root).stdout)
+        for p in out["required_phases"][:-1]:
+            extra = ["--pr", "7"] if p == "land" else []
+            if p == "observe":
+                extra += ["--accepted", '"good", 2026-12-16']
+            assert adv(state, p, *extra, cwd=root).returncode == 0, p
+        assert "acceptance comes first" not in run(LIFECYCLE, "--state", state, "summary",
+                                                   cwd=root).stdout
+        assert adv(state, "release", "--merge-commit", "abc1234", cwd=root).returncode == 0
+        st = json.loads(run(LIFECYCLE, "--state", state, "status", cwd=root).stdout)
+        assert st["accepted"]["words"] == '"good", 2026-12-16'
+
+
+def test_agent_merging_contradicts_pull_requests_and_is_reported():
+    """F2."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "CLAUDE.md").write_text(
+            "<!-- sdlc:begin -->\ntracker: gitea\nrelease.merge_by: agent\n<!-- sdlc:end -->\n")
+        out = json.loads(init_issue(str(root / "s.json"), root).stdout)
+        assert out["config"]["merge_by"] == "host"
+        assert any("merge_by" in p and "pull-request" in p for p in out["config"]["override_problems"])
+        # Without the pull request, agent merging stands and nothing is reported.
+        (root / "CLAUDE.md").write_text(
+            "<!-- sdlc:begin -->\nrelease.merge_by: agent\n<!-- sdlc:end -->\n")
+        out = json.loads(init(str(root / "s.json"), cwd=root).stdout)
+        assert out["config"]["merge_by"] == "agent" and not out["config"]["override_problems"]
+
+
+def test_skipping_the_phase_that_records_it_is_reported():
+    """F3."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "CLAUDE.md").write_text(
+            "<!-- sdlc:begin -->\ntracker: gitea\nphases.release: skip\n<!-- sdlc:end -->\n")
+        r = init_issue(str(root / "s.json"), root)
+        problems = json.loads(r.stdout)["config"]["override_problems"]
+        assert any("merge commit" in p for p in problems)
+        assert any("acceptance" in p for p in problems)
+        assert "skips" in r.stderr
+
+
+def test_summary_shows_the_pull_request_without_a_tracker():
+    """F4."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = str(root / "s.json")
+        (root / "CLAUDE.md").write_text(
+            "<!-- sdlc:begin -->\nmerge.via: pull-request\n<!-- sdlc:end -->\n")
+        out = json.loads(init(state, tier="undeployed", cwd=root).stdout)
+        for p in out["required_phases"][: out["required_phases"].index("land")]:
+            assert adv(state, p, cwd=root).returncode == 0, p
+        assert adv(state, "land", "--pr", "7", cwd=root).returncode == 0
+        assert "pull request: 7" in run(LIFECYCLE, "--state", state, "summary", cwd=root).stdout
+
+
+def test_a_state_file_written_by_1_3_advances_to_release():
+    """F6: no issue, no acceptance, no coordination settings in its config."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        state = root / "s.json"
+        out = json.loads(init(str(state), cwd=root).stdout)
+        old = json.loads(state.read_text())
+        for key in ("issue", "needs_acceptance"):
+            old.pop(key)
+        for key in ("tracker", "merge_via", "acceptance", "roles"):
+            old["config"].pop(key)
+        state.write_text(json.dumps(old))
+        for p in out["required_phases"]:
+            assert adv(str(state), p, cwd=root).returncode == 0, p
+        assert run(LIFECYCLE, "--state", str(state), "summary", cwd=root).returncode == 0
+        assert run(LIFECYCLE, "--state", str(state), "status", cwd=root).returncode == 0

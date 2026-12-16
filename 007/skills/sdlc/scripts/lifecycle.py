@@ -146,6 +146,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     # Acceptance applies to what ships to users: a lifecycle that deploys. Under a release train an
     # ordinary change does not deploy, and the release that carries it is the one accepted.
     needs_acceptance = conf["acceptance"] == "required" and "deploy" in required
+    # The pull request is recorded at land and the merge at release; a lifecycle without one of them
+    # would finish without ever recording what the project requires. Reported, not refused: the
+    # project chose the phases, and the conflict is in its settings.
+    if conf["merge_via"] == "pull-request":
+        for phase, what in (("land", "the pull request (--pr)"),
+                            ("release", "the merge commit (--merge-commit)")):
+            if phase not in required:
+                problems.append(f"merge.via: pull-request records {what} at {phase!r}, which "
+                                f"this lifecycle skips — it will finish without it")
+    if needs_acceptance and "release" not in required:
+        problems.append("release.acceptance: required is checked at 'release', which this "
+                        "lifecycle skips — it will finish without the owner's acceptance")
 
     state = {
         "task": args.task,
@@ -217,8 +229,10 @@ def cmd_advance(args: argparse.Namespace) -> int:
     pr = (args.pr or "").strip()
     merge_commit = (args.merge_commit or "").strip()
     accepted = (args.accepted or "").strip()
-    for flag, value, home in (("--pr", pr, "land"), ("--merge-commit", merge_commit, "release"),
-                              ("--accepted", accepted, "release")):
+    # --accepted is the exception: the owner accepts whenever they have used the build (a build of
+    # main before a train's release is prepared, or the branch's running build), so it is recorded
+    # at whatever phase that happens; `release` only checks that it has been.
+    for flag, value, home in (("--pr", pr, "land"), ("--merge-commit", merge_commit, "release")):
         if value and phase != home:
             print(f"lifecycle: {flag} only applies to the {home} phase", file=sys.stderr)
             return 1
@@ -232,11 +246,11 @@ def cmd_advance(args: argparse.Namespace) -> int:
         )
         return 1
     if phase == "release":
-        if state.get("needs_acceptance") and not accepted:
+        if state.get("needs_acceptance") and not (accepted or state.get("accepted")):
             print(
                 "lifecycle: refusing release — the owner has not accepted it (release.acceptance).\n"
-                "  Put the build in front of the owner, then record their words and the date:\n"
-                "  --accepted \"<the owner's words>, <date>\".",
+                "  Put the build in front of the owner, then record their words and the date, on\n"
+                "  any phase: --accepted \"<the owner's words>, <date>\".",
                 file=sys.stderr,
             )
             return 1
@@ -345,13 +359,11 @@ def cmd_summary(args: argparse.Namespace) -> int:
     print(f"class: {klass}" + (f"  ({class_why})" if class_why else ""))
     print(f"  testing: {dial['testing']}")
     print(f"  review:  {dial['review']}")
-    if state.get("issue"):
-        line = f"issue: {state['issue']}"
-        if state.get("pr"):
-            line += f"  pull request: {state['pr']}"
-        if state.get("merge_commit"):
-            line += f"  merged: {state['merge_commit']}"
-        print(line)
+    parts = [f"{label}: {state[key]}" for key, label in
+             (("issue", "issue"), ("pr", "pull request"), ("merge_commit", "merged"))
+             if state.get(key)]
+    if parts:
+        print("  ".join(parts))
     if state.get("needs_acceptance"):
         acc = state.get("accepted")
         print("acceptance: " + (f"{acc['words']}" if acc else "due before release — the owner uses it first"))
@@ -453,7 +465,8 @@ def main() -> int:
     p.add_argument(
         "--accepted",
         default="",
-        help="release only: the owner's acceptance, in their words, with the date",
+        help="any phase: the owner's acceptance, in their words, with the date (release needs it "
+             "when release.acceptance is required and the lifecycle deploys)",
     )
     p.set_defaults(func=cmd_advance)
 

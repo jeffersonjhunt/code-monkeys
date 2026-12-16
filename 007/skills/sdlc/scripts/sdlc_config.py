@@ -232,17 +232,26 @@ def load(start: Path | None = None) -> dict:
     """Everything a caller needs: tiers, overrides, where they came from, and any problems."""
     claude = find_claude_md(start)
     overrides, problems = parse_overrides(claude)
+    coord = coordination(overrides)
+    merge_by = overrides.get("release.merge_by", overrides.get("land.merge_by", "host"))
+    # An agent cannot merge a pull request into a protected main that only the owner merges. The
+    # pull request is the more specific statement (and the one the forge enforces), so it wins —
+    # and the contradiction is reported rather than settled silently.
+    if merge_by == "agent" and coord["merge_via"] == "pull-request":
+        problems.append(
+            "release.merge_by: agent contradicts merge.via: pull-request (set or implied by "
+            "tracker) — the owner merges pull requests; remove one of the two"
+        )
+        merge_by = "host"
     return {
         "claude_md": str(claude) if claude else None,
         "overrides": overrides,
         "override_problems": problems,
         "tiers": resolve_tiers(overrides),
-        "merge_by": overrides.get(
-            "release.merge_by", overrides.get("land.merge_by", "host")
-        ),
+        "merge_by": merge_by,
         "require_negative": overrides.get("verify.require_negative", "true") == "true",
         "release_model": overrides.get("release.model", "branch"),
-        **coordination(overrides),
+        **coord,
     }
 
 
