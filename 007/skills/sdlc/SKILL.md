@@ -4,7 +4,7 @@ description: The default software development lifecycle every agent follows — 
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.4.0"
+  version: "1.4.1"
 dependencies:
   - review-adversarial
 ---
@@ -22,7 +22,7 @@ Applied uniformly they make a two-line fix cost an hour. Two choices at intake k
 happening: the **tier** says which phases apply, the **class** says how much testing and review
 happens inside them.
 
-Projects override it in their own `CLAUDE.md` — see [`references/overrides.md`](references/overrides.md).
+Projects override it in their own `CLAUDE.md` or `AGENTS.md` — see [`references/overrides.md`](references/overrides.md).
 
 **With a tracker** (`tracker: gitea|github|gitlab` in the project's sdlc block) the work is run as
 [`references/coordination.md`](references/coordination.md) says: every piece of work is an issue on
@@ -314,5 +314,5 @@ Add it to `.gitignore`.
 
 ## Overrides
 
-A project changes any of this from its own `CLAUDE.md`. See
+A project changes any of this from its own `CLAUDE.md` or `AGENTS.md`. See
 [`references/overrides.md`](references/overrides.md).

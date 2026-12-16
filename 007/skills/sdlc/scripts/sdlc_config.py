@@ -120,13 +120,30 @@ KNOWN_KEYS = {
 FREE_KEYS = {"roles.coordinator", "roles.builder"}
 
 
+def _has_block(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return SENTINEL_BEGIN in text and SENTINEL_END in text
+
+
 def find_claude_md(start: Path | None = None) -> Path | None:
-    """Search upward for a CLAUDE.md. Upward, so a worktree finds its repo's file."""
+    """Search upward for the project's instructions file. Upward, so a worktree finds its repo's file.
+
+    In each directory, a CLAUDE.md, then an AGENTS.md, that holds an sdlc block is taken. Failing
+    that, a CLAUDE.md without one still ends the search, as it always has: it marks the project's
+    root. An AGENTS.md without a block is passed over, so a project that keeps its instructions in
+    AGENTS.md gets the block it writes there, and no other project's results change.
+    """
     cur = (start or Path.cwd()).resolve()
     for d in [cur, *cur.parents]:
-        candidate = d / "CLAUDE.md"
-        if candidate.is_file():
-            return candidate
+        claude, agents = d / "CLAUDE.md", d / "AGENTS.md"
+        for candidate in (claude, agents):
+            if candidate.is_file() and _has_block(candidate):
+                return candidate
+        if claude.is_file():
+            return claude
     return None
 
 
