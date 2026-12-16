@@ -91,8 +91,11 @@ can OOM either one.
 6. **The `cuda-*` legs resolve their upstream versions when they build** (`primates/resolve-versions.py`, latest
    stable release), so the two GPU legs can straddle an upstream release. `manifest-push.sh` then makes only
    `:latest` for that image and says the arches disagree; no `<name>:<version>` is published. Report it, and rebuild
-   the stale leg. (A build can be pinned with an env var of the ARG's name on the build host, e.g.
-   `VLLM_VERSION=v0.34.0`; see `primates/CLAUDE.md` *Upstream versions* -- this skill does not set one.) A
+   the stale leg. To build a **tested** version instead of the latest, pin it per leg with `<LEG>_PINS`
+   (config or env), e.g. `GPU_ARM64_PINS="LLAMA_CPP_VERSION=v1.1.1"` -- pin **both** GPU legs alike, or the
+   arches disagree. Only the resolver's own names (`VLLM_VERSION`, `LLAMA_CPP_VERSION`, `COMFYUI_VERSION`, the
+   torch ones) and plain version strings are accepted; anything else exits 2 before any host is touched. `plan`
+   shows a leg's pins, and each leg's log line records them. See `primates/CLAUDE.md` *Upstream versions*. A
    resolution failure (GitHub rate limit, a non-exact pin) fails the leg before anything is built.
 
 ## Configuration

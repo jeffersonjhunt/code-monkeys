@@ -42,7 +42,8 @@ def F(tmp_path: Path):
     git(src, "init", "-q", "-b", "master")
     (src / "primates").mkdir()
     sh(src / "primates" / "build-push.sh",
-       f'printf "%s|%s|%s\\n" "$BUILD_ARGS" "$*" "$(cat "$GD_REGISTRY_PASSWORD_FILE" 2>/dev/null)" >> {log}/build-push\n'
+       f'printf "%s|%s|%s|%s\\n" "$BUILD_ARGS" "$*" "$(cat "$GD_REGISTRY_PASSWORD_FILE" 2>/dev/null)" '
+       f'"${{LLAMA_CPP_VERSION:-}},${{VLLM_VERSION:-}}" >> {log}/build-push\n'
        'exit ${FAKE_BUILD_RC:-0}\n')
     sh(src / "primates" / "manifest-push.sh", f'printf "%s|%s\\n" "$*" "$(cat)" >> {log}/manifest-push\n')
     (src / "primates" / "registry-lib.sh").write_text(
@@ -232,7 +233,8 @@ def test_start_runs_the_leg_detached_with_the_secret_on_stdin_only_and_shreds_it
     assert r.returncode == 0 and "started pid=" in r.stdout, r.stdout + r.stderr
     out = wait_finished(F)
     assert "FINISHED rc=0" in out
-    args, images, seen = logged(F, "build-push").strip().split("|")
+    args, images, seen, pins = logged(F, "build-push").strip().split("|")
+    assert pins == ","                          # no leg pins configured -> no version env reaches the build
     assert seen == SECRET                       # build-push.sh read it from GD_REGISTRY_PASSWORD_FILE
     assert "codemonkey" in images and "spark-bench" not in images
     assert SECRET not in logged(F, "argv")      # never on ssh's argv
@@ -403,3 +405,32 @@ def test_remote_path_prefix_default_and_seam(F):
     assert "PATH=/opt/x:$PATH" in custom and "/usr/local/bin" not in custom
     none = sent("")                                   # set but empty: prepend nothing, and no stray leading ":"
     assert "export PATH=$PATH" in none and "/usr/local/bin" not in none
+
+
+# ---- per-leg upstream version pins (<LEG>_PINS) ------------------------------------------------------------------
+
+def test_a_pin_reaches_only_its_own_legs_build(F):
+    r = run(F, "start", "cpu-arm64", "gpu-arm64", GPU_ARM64_HOST="armbox",
+            GPU_ARM64_PINS="LLAMA_CPP_VERSION=v1.1.1 VLLM_VERSION=v0.34.0", GD_REGISTRY_PASSWORD_FILE=F["secret"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    wait_finished(F)
+    calls = logged(F, "build-push").strip().splitlines()
+    assert len(calls) == 2
+    assert calls[0].split("|")[3] == ","                      # the CPU leg: no pin leaks into it
+    assert calls[1].split("|")[3] == "v1.1.1,v0.34.0"         # the GPU leg: both pins in its environment
+
+
+@pytest.mark.parametrize("pins", ["PATH=/tmp", "LD_PRELOAD=x.so", "LLAMA_CPP_VERSION=v1;id", "LLAMA_CPP_VERSION=$(id)",
+                                  "LLAMA_CPP_VERSION=", "LLAMA_CPP_VERSION", "llama_cpp_version=v1"])
+def test_a_pin_outside_the_allowlist_or_unsafe_is_refused_before_any_host(F, pins):
+    r = run(F, "start", "gpu-arm64", GPU_ARM64_HOST="armbox", GPU_ARM64_PINS=pins,
+            GD_REGISTRY_PASSWORD_FILE=F["secret"])
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "PINS" in r.stderr
+    assert not logged(F, "build-push")
+
+
+def test_plan_shows_a_legs_pins(F):
+    r = run(F, "plan", GPU_ARM64_HOST="armbox", GPU_ARM64_PINS="LLAMA_CPP_VERSION=v1.1.1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PINS=LLAMA_CPP_VERSION=v1.1.1" in r.stdout

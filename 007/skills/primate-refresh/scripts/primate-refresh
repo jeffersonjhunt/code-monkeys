@@ -41,6 +41,7 @@ die() { echo "primate-refresh: $*" >&2; exit "${RC:-1}"; }
 VARS=(SSH_USER CM_DIR CM_REF LOG_DIR CPU_AMD64_HOST CPU_ARM64_HOST GPU_AMD64_HOST GPU_ARM64_HOST
       CPU_AMD64_IMAGES CPU_ARM64_IMAGES GPU_AMD64_IMAGES GPU_ARM64_IMAGES
       CPU_AMD64_BUILD_ARGS CPU_ARM64_BUILD_ARGS GPU_AMD64_BUILD_ARGS GPU_ARM64_BUILD_ARGS
+      CPU_AMD64_PINS CPU_ARM64_PINS GPU_AMD64_PINS GPU_ARM64_PINS
       GPU_AMD64_MIN_MEM_GIB GPU_ARM64_MIN_MEM_GIB MANIFEST_HOST BUSY_CHECK_CMD)
 declare -A ENVSET=()
 for v in "${VARS[@]}"; do [ -n "${!v+x}" ] && ENVSET[$v]=${!v}; done
@@ -64,6 +65,15 @@ key() { local l=${1^^}; printf '%s' "${l//-/_}"; }                 # cpu-amd64 -
 leg_host() { local k; k="$(key "$1")_HOST"; printf '%s' "${!k:-}"; }
 leg_images() { local k; k="$(key "$1")_IMAGES"; printf '%s' "${!k}"; }
 leg_args() { local k; k="$(key "$1")_BUILD_ARGS"; printf '%s' "${!k}"; }
+leg_pins() { local k; k="$(key "$1")_PINS"; printf '%s' "${!k:-}"; }
+# <LEG>_PINS: space-separated NAME=VALUE upstream-version overrides for that leg's build (primates/resolve-versions.py
+# reads them from the environment). Only the resolver's own names, only plain version strings -- they reach a remote
+# shell, so anything else is refused before any host is touched.
+PIN_NAMES=" VLLM_VERSION LLAMA_CPP_VERSION COMFYUI_VERSION TORCH_VERSION TORCHVISION_VERSION TORCHAUDIO_VERSION PYTORCH_VERSION "
+check_pins() { local l p; for l in "$@"; do for p in $(leg_pins "$l"); do
+  [[ "$p" =~ ^([A-Z_]+)=([A-Za-z0-9._+-]+)$ ]] && [[ "$PIN_NAMES" == *" ${BASH_REMATCH[1]} "* ]] ||
+    RC=2 die "$(key "$l")_PINS: '$p' is not NAME=VERSION with NAME one of:$PIN_NAMES"
+done; done; }
 leg_arch() { printf '%s' "${1#*-}"; }
 mhost() { local h=${MANIFEST_HOST:-${CPU_AMD64_HOST:-}}; [ -n "$h" ] || RC=2 die "no MANIFEST_HOST and no CPU_AMD64_HOST"; printf %s "$h"; }
 enabled() { local l out=(); for l in "${LEGS[@]}"; do [ -n "$(leg_host "$l")" ] && out+=("$l"); done; printf '%s\n' "${out[@]}"; }
@@ -107,6 +117,7 @@ cmd_plan() {
   local l; while read -r l; do
     printf '  %-10s %-24s %s\n' "$l" "$(leg_host "$l")" "$(leg_images "$l")"
     [ -n "$(leg_args "$l")" ] && printf '  %-10s %-24s BUILD_ARGS=%s\n' "" "" "$(leg_args "$l")"
+    [ -n "$(leg_pins "$l")" ] && printf '  %-10s %-24s PINS=%s\n' "" "" "$(leg_pins "$l")"
   done < <(enabled)
   echo "manifest + verify on: ${MANIFEST_HOST:-${CPU_AMD64_HOST:-<none: set MANIFEST_HOST>}}   images: $(all_images)"
 }
@@ -180,7 +191,7 @@ RUNNING='pgrep -f "^(/[^ ]*/)?bash [.]/(build|manifest)-push[.]sh" 2>/dev/null |
 
 # (bash ./x.sh: the publish scripts are mode 644 in git -- a run as ./x.sh is "Permission denied", rc 126)
 # On the host: the secret (stdin) -> a 0700 shm dir; a detached runner does each leg's build-push.sh in turn and
-# shreds the dir when it exits, on every path. $1 checkout, $2 log dir, $3 stamp, then (name, build args, images)...
+# shreds the dir when it exits, on every path. $1 checkout, $2 log dir, $3 stamp, then (name, build args, pins, images)...
 START='umask 077
 d=$(mktemp -d /dev/shm/primate-refresh.XXXXXX 2>/dev/null || mktemp -d) || exit 3
 cat > "$d/s"; [ -s "$d/s" ] || { rm -rf "$d"; echo "no secret on stdin"; exit 8; }
@@ -191,10 +202,10 @@ trap wipe EXIT
 trap "exit 130" INT TERM HUP
 cd "$co/primates" || exit 3
 rc=0
-while [ $# -ge 3 ]; do
-  echo ">>> primate-refresh leg $1 @ $(date -u +%FT%TZ): BUILD_ARGS=[$2] images: $3"
-  BUILD_ARGS="$2" GD_REGISTRY_PASSWORD_FILE="$d/s" bash ./build-push.sh $3 || { rc=$?; echo ">>> primate-refresh leg $1 FAILED rc=$rc"; break; }
-  shift 3
+while [ $# -ge 4 ]; do
+  echo ">>> primate-refresh leg $1 @ $(date -u +%FT%TZ): BUILD_ARGS=[$2] PINS=[$3] images: $4"
+  env $3 BUILD_ARGS="$2" GD_REGISTRY_PASSWORD_FILE="$d/s" bash ./build-push.sh $4 || { rc=$?; echo ">>> primate-refresh leg $1 FAILED rc=$rc"; break; }
+  shift 4
 done
 echo ">>> primate-refresh FINISHED rc=$rc @ $(date -u +%FT%TZ)"
 exit $rc
@@ -212,6 +223,7 @@ cmd_start() {
     case " ${LEGS[*]} " in *" $l "*) ;; *) RC=2 die "unknown leg '$l' (${LEGS[*]} | all)";; esac
     [ -n "$(leg_host "$l")" ] || RC=2 die "leg $l has no host in the config"
   done
+  check_pins "${want[@]}"
   local sf; sf=$(secret_file) || exit $?
   local stamp h legargs n targets busy=0; stamp=$(date -u +%Y%m%dT%H%M%SZ)
   targets=$(for l in "${want[@]}"; do leg_host "$l"; echo; done | awk 'NF && !s[$0]++')
@@ -224,7 +236,7 @@ cmd_start() {
   [ $busy = 0 ] || die "start refused: nothing was started (above)"
   for h in $targets; do
     legargs=()
-    for l in "${want[@]}"; do [ "$(leg_host "$l")" = "$h" ] && legargs+=("$l" "$(leg_args "$l")" "$(leg_images "$l")"); done
+    for l in "${want[@]}"; do [ "$(leg_host "$l")" = "$h" ] && legargs+=("$l" "$(leg_args "$l")" "$(leg_pins "$l")" "$(leg_images "$l")"); done
     printf '  %s: ' "$h"
     rsh "$h" "$START" "$CM_DIR" "$LOG_DIR" "$stamp" "${legargs[@]}" < "$sf" || die "start on $h failed"
   done
