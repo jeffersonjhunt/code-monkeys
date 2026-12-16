@@ -4,7 +4,7 @@ description: The default software development lifecycle every agent follows — 
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.3.0"
+  version: "1.4.0"
 dependencies:
   - review-adversarial
 ---
@@ -23,6 +23,12 @@ happening: the **tier** says which phases apply, the **class** says how much tes
 happens inside them.
 
 Projects override it in their own `CLAUDE.md` — see [`references/overrides.md`](references/overrides.md).
+
+**With a tracker** (`tracker: gitea|github|gitlab` in the project's sdlc block) the work is run as
+[`references/coordination.md`](references/coordination.md) says: every piece of work is an issue on
+a board, each agent role works as its own forge account, branches name their issue, the owner merges
+pull requests into a protected `main`, and nothing a user sees is released before the owner has
+used and accepted it. Without one, everything below works as it always has.
 
 ## Start here
 
@@ -97,9 +103,10 @@ The owner sets the dial. If they say a class of work is getting too much process
 **1 Intake** — restate the ask in your own words. Declare the tier and why. Name the **unit of work**
 (the smallest thing that can be built, verified and reverted on its own). State what "done" means.
 
-**2 Plan** — every tier except `trivial`: write the plan **as a file** (units, files, tests,
-risks), put numbered questions to the owner with a recommendation on each, record their answers
-verbatim at the end of the file, *then* write code. If the ask is ambiguous in a way that changes
+**2 Plan** — every tier except `trivial`: write the plan (units, files, tests, risks), put
+numbered questions to the owner with a recommendation on each, record their answers verbatim, *then*
+write code. With a tracker the plan, the questions and the answers (quoted, dated) go **on the
+issue**, a long design on a wiki page linked from it; without one, in a file. If the ask is ambiguous in a way that changes
 the work, ask before planning, not after building. See *Working with the owner* below.
 
 **3 Isolate** — a branch, in a worktree. **Never `main`.** Never a deployment artifact (a clone that
@@ -116,7 +123,8 @@ after the gate. Every finding goes to the owner for a disposition before anythin
 `content` gets no round.
 
 **7 Land** — push the **branch**, and stop there. This is *not* the merge. Report what is ready and
-what you did not do. Pushing a branch commit onward to main after every commit is developing on main
+what you did not do. With `merge.via: pull-request` (the default with a tracker), open the pull
+request now: it closes the issue and quotes the gate's result. Pushing a branch commit onward to main after every commit is developing on main
 with extra steps.
 
 **8 Deploy** — deploy **the branch's sha**, not main. Deploy tooling takes any ref; the point of
@@ -129,7 +137,10 @@ rollback path.
 specific failure the change was supposed to prevent.
 
 **10 Release** — *now* merge, on the evidence from 8 and 9. **The host merges**, and only on their
-word. If observation went badly the alternative is redeploying the previous digest and fixing the
+word. With `merge.via: pull-request` the owner merges the pull request themself; you check the branch
+is in `main` and record the merge commit. With `release.acceptance: required`, anything that ships
+to users is first used and **accepted by the owner** — a build from `main`, with its own pre-release
+version and build number, and a list of what to try ([`coordination.md`](references/coordination.md#acceptance-first)). If observation went badly the alternative is redeploying the previous digest and fixing the
 branch — no merge to unwind.
 
 > Merging before deploying inverts this: it makes main a promise rather than a record, and throws
@@ -216,8 +227,10 @@ The detail and the reasons are in [`references/owner-loop.md`](references/owner-
 - **If a decision rested on a fact that turns out false, go back** with the corrected fact and a
   revised recommendation. Do not quietly do something different.
 - **Report shape:** the outcome in one line; then what is in it and what needs their word, numbered;
-  findings as a table; end with exactly what they can say next. If something you did broke
-  something, that is the first line.
+  findings as a table; end with exactly what they can say next, the approval question last in its
+  own paragraph. If something you did broke something, that is the first line.
+- **Verify, don't relay.** When another agent did the work, read its diff, logs and checksums
+  yourself before telling the owner it is ready ([`coordination.md`](references/coordination.md#coordinator-and-builders)).
 
 ## Git
 
@@ -226,8 +239,11 @@ The detail and the reasons are in [`references/owner-loop.md`](references/owner-
   message in the next commit's message.
 - `git add` **named paths** — `git add -u` and `-A` pull in files that are not yours.
 - Commit messages from a file (`git commit -F`); inline quoting breaks on the first apostrophe.
-- Merge `--no-ff`, from a detached worktree at `origin/main`, pushing `HEAD:refs/heads/main` — the
-  owner's main checkout may hold unrelated edits and must not be disturbed. First check the branch
+- **With `merge.via: pull-request`, you never merge:** open the pull request; the owner merges it.
+  Push as the role's own account, never with the owner's key.
+- With `merge.via: direct`, on the owner's word: merge `--no-ff`, from a detached worktree at
+  `origin/main`, pushing `HEAD:refs/heads/main` — the owner's main checkout may hold unrelated edits
+  and must not be disturbed. First check the branch
   contains current main (`git merge-base --is-ancestor origin/main <branch>`); if it does, the
   branch's gate counts for main.
 - Never delete a branch or repository on any remote unless the owner names it.
@@ -242,6 +258,7 @@ The detail and the reasons are in [`references/owner-loop.md`](references/owner-
 | [`references/release.md`](references/release.md) | staging → observe → rollback drill → production; stopping and resuming |
 | [`references/interfaces.md`](references/interfaces.md) | versioning, freezing an interface, downstream consumers |
 | [`references/environment.md`](references/environment.md) | container, shell and long-run traps |
+| [`references/coordination.md`](references/coordination.md) | a tracker, agent accounts, pull requests, coordinator and builders, acceptance first |
 | [`references/overrides.md`](references/overrides.md) | changing any of this per project |
 
 ## Scripts
@@ -268,12 +285,21 @@ python scripts/lifecycle.py advance land --evidence "pushed branch feat/x, not m
 python scripts/lifecycle.py advance release --evidence "observed healthy on minerva; merged"
 python scripts/lifecycle.py status
 python scripts/lifecycle.py summary
+
+# with a tracker: the issue at init, the pull request at land, the merge (and acceptance) at release
+python scripts/lifecycle.py init --tier standard --task "add X" --why "one service" --issue 123
+python scripts/lifecycle.py advance land --evidence "pushed feat/123-x" --pr 124
+python scripts/lifecycle.py advance release --evidence "merged by the owner" --merge-commit 3f2a9c1 \
+    --accepted "\"looks good\", 2026-12-16"
 ```
 
 `advance` refuses a phase whose prerequisites are unmet — `land` before `verify` has evidence, and
 `release` before `deploy` and `observe` have theirs, where the lifecycle requires them (an
 `undeployed` tier, or an ordinary change under `release.model: train`, does not). `--evidence` is a free-text claim about what was actually done; it is recorded, not
-validated — the point is that the claim exists and is attributable. For `behaviour` and `interface`
+validated — the point is that the claim exists and is attributable. With a tracker, `init` needs
+`--issue`; with `merge.via: pull-request`, `land` needs `--pr` and `release` needs `--merge-commit`;
+with `release.acceptance: required`, a lifecycle that deploys needs `--accepted` at `release`. Each
+flag is refused on any other phase. For `behaviour` and `interface`
 classes, `verify` evidence must mention a negative test or be given with `--no-new-guard`; the
 waiver is recorded and shown by `summary` and `status` (`verify_no_new_guard`), so a waived check
 never reads like one that ran.

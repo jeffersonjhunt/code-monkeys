@@ -6,6 +6,11 @@ names of the steps matter more than the tools.
 
 ## The sequence
 
+0. **Acceptance first** (`release.acceptance: required`, the default with a tracker): before any of
+   the steps below, the owner uses a build of what the release carries — from `main`, with a
+   pre-release version and its own build number, and a short list of what to try — and says it is
+   accepted. What they find is fixed on `main` and a new build goes out. Nothing below starts until
+   then. See [`coordination.md`](coordination.md#acceptance-first).
 1. **Decisions file first.** One page: the source sha, which test tier and why, what assets change,
    the rollback target, what happens at production. The owner approves this, not a conversation.
 2. **The tier.** Quick, unless core code changed since the last slow tier (see `testing.md`).
@@ -19,9 +24,10 @@ names of the steps matter more than the tools.
 8. **Rollback drill**: deploy the previous build and run **its own** smoke suite (from a worktree at
    the old sha — the new suite fails on the old build), then go forward again. Once proven against a
    given old build, do not repeat it the same day.
-9. **Production only on the owner's explicit word**, run from the main session. Smoke on
-   production; publish drafts; retire what was replaced (copy kept); merge the release branch; tag
-   the release commit (annotated) if it is a milestone.
+9. **Production only on the owner's explicit word**, run from the main session. Smoke on production;
+   publish drafts; retire what was replaced (copy kept); merge the release branch (by a pull request
+   the owner merges, with `merge.via: pull-request`); tag the release commit (annotated) if it is a
+   milestone.
 10. **Record it**: shas, asset hashes and sizes, what was published and removed.
 
 ## Stopping cleanly, and resuming
