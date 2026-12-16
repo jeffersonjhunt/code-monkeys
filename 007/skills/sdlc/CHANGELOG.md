@@ -1,5 +1,15 @@
 # Changelog — sdlc
 
+## [1.5.0] - 2026-12-16
+
+- `scripts/forge.py`: the forge calls of the coordination pattern in one script — `issue new`
+  (labels and milestone by name, `--column` for the card), `issue show`, `issue comment`,
+  `issue close`, `card`, `pr new` and `pr show` (merged, and the merge commit `advance release`
+  wants). Gitea through its API with its boards; GitHub through `gh`, without boards. Settings from
+  the environment or a private `--env` file; the token is never printed, and is redacted if the
+  forge echoes it. A wrong label, milestone or column is refused before anything is filed. Standard
+  library only; tested against a fake Gitea.
+
 ## [1.4.1] - 2026-12-16
 
 - The settings block is read from a project's `AGENTS.md` as well as its `CLAUDE.md`. Projects that

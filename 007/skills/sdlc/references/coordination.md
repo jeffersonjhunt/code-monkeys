@@ -126,6 +126,21 @@ until the owner has used it and accepted it. Work that ships nothing is not aske
 | land | the branch pushed and its pull request opened; the issue to Waiting on owner or Ready to merge; `advance land --pr` |
 | release | the owner has accepted it (if it ships to users) and merged the pull request; the branch is in `main`; the issue is Done; `advance release --accepted ... --merge-commit ...` |
 
+## forge.py
+
+`scripts/forge.py` does the forge calls the coordinator makes many times a day, one way: file an
+issue (labels and milestone by name, the card put in a column), comment, close, move a card, open a
+pull request, and `pr show` for whether it is merged and by which commit, the `--merge-commit` that
+`advance release` asks for. JSON on stdout; exit 1 when the forge refuses, 2 when it is not set up.
+
+- Gitea through its API, boards included; GitHub through `gh`, without boards.
+- Its settings come from the environment, or from a private file with `--env`: `FORGE_URL`,
+  `FORGE_OWNER`, `FORGE_PROJECT` (the board), `FORGE_INSECURE=1` for a self-signed certificate, and
+  the token in `FORGE_TOKEN` or the variable `--token-var` names, so each role keeps its own. None
+  of them belong in a repository: a host name is private too.
+- The token is never printed, and is cut out of an error if the forge echoes it back.
+- A wrong label, milestone or column is refused before anything is filed, naming what exists.
+
 ## What a project writes down
 
 The sdlc block switches the pattern on and names the accounts. The project's own instructions file

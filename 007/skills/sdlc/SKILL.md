@@ -4,7 +4,7 @@ description: The default software development lifecycle every agent follows — 
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.4.1"
+  version: "1.5.0"
 dependencies:
   - review-adversarial
 ---
@@ -293,6 +293,9 @@ python scripts/lifecycle.py summary
 # acceptance on whichever phase they give it (release refuses to go on without it)
 python scripts/lifecycle.py init --tier standard --task "add X" --why "one service" --issue 123
 python scripts/lifecycle.py advance land --evidence "pushed feat/123-x" --pr 124
+python scripts/forge.py pr new myrepo --head feat/123-x --title "Add X" --body-file /tmp/pr.md   # with a tracker
+python scripts/forge.py card myrepo 123 "Ready to merge"
+python scripts/forge.py pr show myrepo 124          # merged? merge_commit for advance release
 python scripts/lifecycle.py advance release --evidence "merged by the owner" --merge-commit 3f2a9c1 \
     --accepted "\"looks good\", 2026-12-16"
 ```
