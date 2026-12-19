@@ -4,7 +4,7 @@ description: The default software development lifecycle every agent follows — 
 license: Apache-2.0
 metadata:
   author: ooe
-  version: "1.5.0"
+  version: "1.5.1"
 dependencies:
   - review-adversarial
 ---
@@ -173,6 +173,10 @@ How much to test is set by the class; the full rules are in
   reasons do not get fix loops: bring a moved figure to the owner once, plainly. Drop checks on
   incidental figures (bytes free, record counts) rather than re-pinning them.
 - **Mid-release, re-run only what the fix touches.** Never restart a release for a small fix.
+- **No wall-clock time in a test, gate, bench or profile.** Compare content, never file dates; never
+  write a check that proves a clock was set. Tools that stamp a time honour `SOURCE_DATE_EPOCH`, and
+  the project's gate sets it to one fixed time; a test about dates sets its own clock and is named
+  for it. **When a result varies between runs, suspect the clock first.**
 
 ### Checks that pass while being wrong
 

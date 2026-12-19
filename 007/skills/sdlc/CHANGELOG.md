@@ -1,5 +1,11 @@
 # Changelog — sdlc
 
+## [1.5.1] - 2026-12-18
+
+- No wall-clock time in tests, gates, benches or profiles: `SOURCE_DATE_EPOCH` as the one switch,
+  set by the gate; compare content, never dates; a test about dates owns its clock; suspect the clock
+  first when a result varies (SKILL.md › Verify, references/testing.md › No wall-clock time).
+
 ## [1.5.0] - 2026-12-16
 
 - `scripts/forge.py`: the forge calls of the coordination pattern in one script — `issue new`

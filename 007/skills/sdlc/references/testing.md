@@ -54,6 +54,23 @@ killing our throughput"* and *"only code that's changed should be under test."*
 - New guard tests need the same bar. Periodically delete guards that exist only because a recipe
   demanded one.
 
+## No wall-clock time
+
+The clock is the commonest hidden input: an object file carrying a source file's modified time, a
+copy stamped "now", a profile of a program that reads the date. Each makes two runs of the same
+code differ, and the difference looks like a bug or a measurement.
+
+- **One switch, on by default.** Every tool the project builds or runs that stamps a time honours
+  `SOURCE_DATE_EPOCH` (the reproducible-builds convention): set, it replaces the clock and files'
+  modified times, as UTC. The gate script sets it to a fixed time unless it is already set, so no
+  test, bench or profile script has to remember a flag.
+- **Compare content, never dates.** Two builds are the same when their bytes are. Never write a check
+  that proves a clock was set (running twice and comparing assumes the clock is what differed).
+- **A test about dates owns its clock.** It sets the time it needs and says so in its name; it is
+  the only place a time is checked.
+- **Suspect the clock first** when a result varies between runs, before load, order or the change.
+- A tool that ignores the switch is the bug to fix, once, in the tool; not a flag in each script.
+
 ## Brittle tests
 
 - A test that stops the system mid-operation and reads half-done state should **wait for the state
